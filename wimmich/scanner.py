@@ -50,6 +50,7 @@ class ScanWorker(QObject):
             self._exif = ExifTool(self._exiftool_path or None)
             found = 0
             removed = 0
+            self._besucht: set[str] = set()
 
             for root in roots:
                 if self._cancel:
@@ -68,10 +69,16 @@ class ScanWorker(QObject):
                         self._read_metadata(begrenzt=True)
                     self.folder_done.emit(folder, count)
                     self.progress.emit(f"Eingelesen: {folder}", found)
+                if self._cancel:
+                    break
+
+                removed += self._verschwundene_ordner(root_path)
 
             self._db.commit()
             if not self._cancel:
                 self._read_metadata()      # Rest nachziehen
+            if not self._cancel:
+                self._texte_nachlesen()
             self._db.commit()
             self.finished.emit(found, removed)
         except Exception as exc:  # Hintergrundthread darf nicht still sterben
@@ -85,6 +92,48 @@ class ScanWorker(QObject):
 
     # -- Ordnerdurchlauf -----------------------------------------------
 
+    def _verschwundene_ordner(self, wurzel: Path) -> int:
+        """Einträge aus Ordnern entfernen, die es nicht mehr gibt.
+
+        os.walk kommt an einem gelöschten Ordner nie vorbei, seine
+        Bilder blieben deshalb für immer im Index. Vorsicht bei
+        Netzlaufwerken: entfernt wird nur, solange die Wurzel selbst
+        noch antwortet.
+        """
+        weg = 0
+        for ordner in self._db.ordner_unter(str(wurzel)):
+            if ordner in self._besucht or Path(ordner).exists():
+                continue
+            if not wurzel.is_dir():
+                break
+            weg += self._db.delete_missing(ordner, set())
+        return weg
+
+    def _texte_nachlesen(self) -> None:
+        """Einmalig: Titel und Stichwörter aus schon gelesenen JPEGs.
+
+        Bis 0.4.2 wurden sie nicht gelesen, und was einmal als gelesen
+        gilt, kommt nie wieder dran. Angefasst werden NUR die drei
+        Textfelder - Bewertungen, die allein im Index stehen, bleiben.
+        """
+        if self._db.merker("texte_nachgelesen"):
+            return
+        zeilen = self._db.ohne_texte()
+        for i in range(0, len(zeilen), _METADATA_BATCH):
+            if self._cancel:
+                return
+            teil = zeilen[i:i + _METADATA_BATCH]
+            gelesen = read_fast([z["path"] for z in teil])
+            for zeile in teil:
+                meta = gelesen.get(str(Path(zeile["path"]))) or {}
+                if meta.get("title") or meta.get("caption") or meta.get("keywords"):
+                    self._db.texte_nachtragen(zeile["id"], meta)
+            self._db.commit()
+            self.progress.emit(
+                f"Titel und Stichwörter: {min(i + _METADATA_BATCH, len(zeilen))} "
+                f"von {len(zeilen)}", self._done)
+        self._db.merker_setzen("texte_nachgelesen", "1")
+
     def _walk(self, root: Path):
         pending = 0
         for dirpath, dirnames, filenames in os.walk(root):
@@ -93,6 +142,7 @@ class ScanWorker(QObject):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
 
             folder = str(Path(dirpath))
+            self._besucht.add(folder)
             if self._is_excluded(folder):
                 # Nicht hineinlaufen: der ganze Zweig bleibt draußen
                 dirnames[:] = []
@@ -105,11 +155,14 @@ class ScanWorker(QObject):
                 if ext not in IMAGE_EXTS:
                     continue
                 full = str(Path(dirpath) / name)
+                # Gesehen ist gesehen, auch wenn stat() gleich scheitert:
+                # bricht das Netzlaufwerk mitten im Ordner weg, dürfen
+                # die übrigen Zeilen nicht als verschwunden gelten.
+                seen.add(full)
                 try:
                     stat = os.stat(full)
                 except OSError:
                     continue
-                seen.add(full)
                 self._db.upsert_file(
                     path=full,
                     folder=folder,
@@ -177,11 +230,8 @@ class ScanWorker(QObject):
 
             if langsam:
                 if self._exif and self._exif.available:
-                    try:
-                        gelesen.update(
-                            self._exif.read_batch([r["path"] for r in langsam]))
-                    except Exception:
-                        pass
+                    gelesen.update(
+                        self._mit_exiftool([r["path"] for r in langsam]))
                 elif not self._gewarnt:
                     self._gewarnt = True
                     self.progress.emit(
@@ -199,14 +249,33 @@ class ScanWorker(QObject):
                     for key, value in zusatz.items():
                         if value not in (None, "", 0) or key == "rating":
                             meta[key] = value
-                # Auch Unlesbares als erledigt markieren, sonst Endlosschleife
-                self._db.store_metadata(row["id"], meta or {})
+                # Auch Unlesbares als erledigt markieren, sonst Endlosschleife -
+                # aber ohne zu überschreiben, was schon bekannt ist.
+                if meta is None:
+                    self._db.metadaten_unlesbar(row["id"])
+                else:
+                    self._db.store_metadata(row["id"], meta)
                 self._done += 1
 
             self._db.commit()
             self.progress.emit(f"Metadaten gelesen: {self._done}", self._done)
             if begrenzt:
                 return
+
+    def _mit_exiftool(self, pfade: list[str]) -> dict[str, dict]:
+        """Stapel lesen; reißt EINE Datei exiftool mit, einzeln weiter."""
+        try:
+            return self._exif.read_batch(pfade)
+        except Exception:
+            ergebnis: dict[str, dict] = {}
+            for pfad in pfade:
+                if self._cancel:
+                    break
+                try:
+                    ergebnis.update(self._exif.read_batch([pfad]))
+                except Exception:
+                    continue
+            return ergebnis
 
     def _read_sidecars(self, rows) -> dict[int, dict]:
         """Liest vorhandene XMP-Sidecars zu RAW-Dateien.
@@ -225,7 +294,7 @@ class ScanWorker(QObject):
         if not wanted or not self._exif or not self._exif.available:
             return {}
 
-        data = self._exif.read_batch(list(wanted))
+        data = self._mit_exiftool(list(wanted))
         result: dict[int, dict] = {}
         for sidecar_path, photo_id in wanted.items():
             meta = data.get(str(Path(sidecar_path)))

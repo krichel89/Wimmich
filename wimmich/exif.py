@@ -7,6 +7,7 @@ erwartet. Gelesen wird im Stapel über den -stay_open-Modus.
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import subprocess
@@ -16,6 +17,9 @@ from pathlib import Path
 
 from .config import find_exiftool, is_raw
 from .marks import clamp_rating
+
+# Pfade gehen als UTF-8 an exiftool - beim Lesen UND beim Schreiben.
+_DATEINAMEN = ["-charset", "filename=utf8"]
 
 # Tags, die wir in den Index übernehmen.
 _READ_ARGS = [
@@ -43,6 +47,7 @@ _XMP_RATING = re.compile(r'xmp:Rating\s*=\s*"(-?\d+)"|<xmp:Rating>\s*(-?\d+)')
 _XMP_LABEL = re.compile(r'xmp:Label\s*=\s*"([^"]*)"|<xmp:Label>([^<]*)')
 
 # EXIF-Kennungen, ohne Namen aus fremden Bibliotheken
+_TAG_DESCRIPTION = 0x010E
 _TAG_MODEL = 0x0110
 _TAG_EXIF_IFD = 0x8769
 _TAG_DATETIME_ORIGINAL = 0x9003
@@ -97,6 +102,7 @@ def read_fast(paths: list[str]) -> dict[str, dict]:
                 exif = bild.getexif()
                 breite, hoehe = _gedreht(breite, hoehe, exif.get(274))
                 xmp = bild.info.get("xmp") or b""
+                iptc = _iptc(bild)
         except Exception:
             continue
 
@@ -116,6 +122,7 @@ def read_fast(paths: list[str]) -> dict[str, dict]:
         if isinstance(xmp, str):
             xmp = xmp.encode("utf-8", "ignore")
         bewertung, marke = _xmp_marks(xmp)
+        titel, text, worte = _texte(xmp, iptc, exif.get(_TAG_DESCRIPTION))
 
         ergebnis[str(Path(pfad))] = {
             "width": breite, "height": hoehe,
@@ -129,7 +136,7 @@ def read_fast(paths: list[str]) -> dict[str, dict]:
             "exposure_time": _exposure_text(unter.get(_TAG_EXPOSURE_TIME)),
             "rating": bewertung,
             "label": marke,
-            "title": None, "caption": None, "keywords": None,
+            "title": titel, "caption": text, "keywords": worte,
         }
     return ergebnis
 
@@ -154,6 +161,53 @@ def _xmp_marks(xmp: bytes) -> tuple[int, str | None]:
     if treffer:
         marke = (treffer.group(1) or treffer.group(2) or "").strip() or None
     return bewertung, marke
+
+
+def _iptc(bild) -> dict:
+    """IPTC-Block einer Datei; leer, wenn es keinen gibt."""
+    try:
+        from PIL import IptcImagePlugin
+        return IptcImagePlugin.getiptcinfo(bild) or {}
+    except Exception:
+        return {}
+
+
+def _iptc_werte(iptc: dict, nummer: int) -> list[str]:
+    roh = iptc.get((2, nummer)) or []
+    texte = []
+    for wert in roh if isinstance(roh, list) else [roh]:
+        try:
+            text = bytes(wert).decode("utf-8")
+        except UnicodeDecodeError:
+            text = bytes(wert).decode("cp1252", "replace")
+        if text.strip("\x00 "):
+            texte.append(text.strip("\x00 "))
+    return texte
+
+
+def _xmp_liste(text: str, feld: str) -> list[str]:
+    """Einträge eines Dublin-Core-Feldes (dc:subject, dc:title …)."""
+    block = re.search(rf"<dc:{feld}\b[^>]*>(.*?)</dc:{feld}>", text, re.S)
+    if not block:
+        return []
+    werte = re.findall(r"<rdf:li\b[^>]*>(.*?)</rdf:li>", block.group(1), re.S)
+    return [w for w in (html.unescape(w).strip() for w in werte) if w]
+
+
+def _texte(xmp: bytes, iptc: dict, beschreibung
+           ) -> tuple[str | None, str | None, str | None]:
+    """Titel, Beschreibung und Stichwörter - XMP zuerst, dann IPTC.
+
+    Bis 0.4.2 blieben die drei bei JPEG immer leer, obwohl das Suchfeld
+    sie verspricht: gelesen wurden sie nur über exiftool, also bei RAW.
+    """
+    text = xmp.decode("utf-8", "ignore") if xmp else ""
+    titel = _xmp_liste(text, "title") or _iptc_werte(iptc, 5)
+    inhalt = _xmp_liste(text, "description") or _iptc_werte(iptc, 120)
+    worte = _xmp_liste(text, "subject") + _iptc_werte(iptc, 25)
+    return (titel[0] if titel else None,
+            inhalt[0] if inhalt else _text(beschreibung),
+            ", ".join(dict.fromkeys(worte)) or None)
 
 
 def _text(wert) -> str | None:
@@ -206,7 +260,61 @@ class ExifTool:
             proc.kill()
 
     def execute(self, args: list[str]) -> str:
-        """Führt einen exiftool-Aufruf aus und liefert die Ausgabe."""
+        """Führt einen exiftool-Aufruf aus und liefert die Ausgabe.
+
+        Ist der Dauerläufer gestorben, wird er EINMAL neu gestartet und
+        der Aufruf wiederholt. Früher blieb der tote Prozess stehen, und
+        bis zum Neustart des Programms scheiterte jeder weitere Aufruf.
+        """
+        try:
+            return self._execute(args)
+        except (ExifToolError, OSError, ValueError):
+            if not self.executable:
+                raise
+            self._wegwerfen()
+        try:
+            return self._execute(args)
+        except (OSError, ValueError) as exc:
+            self._wegwerfen()
+            raise ExifToolError(f"exiftool antwortet nicht: {exc}") from exc
+        except ExifToolError:
+            self._wegwerfen()
+            raise
+
+    def _wegwerfen(self) -> None:
+        """Einen toten Prozess vergessen; der nächste Aufruf startet neu."""
+        with self._lock:
+            proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for strom in (proc.stdin, proc.stdout):
+            try:
+                if strom is not None:
+                    strom.close()
+            except (OSError, ValueError):
+                pass
+
+    def _schreibe(self, args: list[str], ziel: Path) -> None:
+        """Schreibender Aufruf - mit Blick darauf, ob es geklappt hat.
+
+        exiftool meldet Erfolg nur als Text („1 image files updated").
+        Der Zeichensatz für Dateinamen muss hier genauso dabei sein wie
+        beim Lesen: ohne ihn nimmt exiftool unter Windows die Codepage
+        des Systems und findet Pfade mit Umlauten nicht.
+        """
+        antwort = self.execute([*_DATEINAMEN, *args, str(ziel)])
+        treffer = re.findall(
+            r"(\d+) image files (?:updated|created|unchanged)", antwort)
+        if not any(int(n) for n in treffer):
+            raise ExifToolError("exiftool hat nichts geschrieben "
+                                "(Datei gesperrt, schreibgeschützt oder weg?)")
+
+    def _execute(self, args: list[str]) -> str:
         if not self.executable:
             raise ExifToolError("exiftool nicht gefunden")
         with self._lock:
@@ -278,13 +386,13 @@ class ExifTool:
                 # Sidecar aus der RAW-Datei erzeugen. Achtung: eine
                 # Tag-Zuweisung im selben -o-Aufruf wird von exiftool
                 # ignoriert (geprüft mit 12.76), deshalb zwei Schritte.
-                self.execute(["-o", str(sidecar), str(target)])
-            self.execute(["-overwrite_original", *tags, str(sidecar)])
+                self.execute([*_DATEINAMEN, "-o", str(sidecar), str(target)])
+            self._schreibe(["-overwrite_original", *tags], sidecar)
             return str(sidecar)
 
         if rating is not None and rating >= 0:
             tags.append(f"-EXIF:Rating={rating}")
-        self.execute(["-overwrite_original", *tags, str(target)])
+        self._schreibe(["-overwrite_original", *tags], target)
         return str(target)
 
     def write_rating(self, path: str, rating: int) -> str:

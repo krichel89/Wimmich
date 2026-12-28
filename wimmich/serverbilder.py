@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
 
 from . import APP_NAME, __version__, crashlog, previews, remote_thumbs, theme
 from .canvas import NONE as TOOL_NONE
-from .config import is_raw
+from .config import ERSTER_SERVER, is_raw
 from .edits import EditStack
 from .exif import read_fast
 from .immich import PING_TIMEOUT, ImmichClient, ImmichError
@@ -42,7 +42,7 @@ class _VorschauSignale(QObject):
     """
 
     fertig = pyqtSignal(str, object)
-    client_da = pyqtSignal(object, str)
+    client_da = pyqtSignal(object, str, str)   # Client, Grund, Server
 
     def __init__(self) -> None:
         super().__init__()
@@ -52,11 +52,13 @@ class _VorschauSignale(QObject):
 class _ClientTask(QRunnable):
     """Prueft und verbindet den Server, ohne das Fenster anzuhalten."""
 
-    def __init__(self, url: str, key: str, signale: _VorschauSignale) -> None:
+    def __init__(self, url: str, key: str, signale: _VorschauSignale,
+                 server: str = "") -> None:
         super().__init__()
         self.url = url
         self.key = key
         self.signale = signale
+        self.server = server
 
     def run(self) -> None:
         client = ImmichClient(self.url, self.key)
@@ -70,7 +72,7 @@ class _ClientTask(QRunnable):
         except Exception as exc:
             client, grund = None, str(exc)
         try:
-            self.signale.client_da.emit(client, grund)
+            self.signale.client_da.emit(client, grund, self.server)
         except RuntimeError:
             pass          # Fenster ist inzwischen zu
 
@@ -78,20 +80,24 @@ class _ClientTask(QRunnable):
 class _ServerSignale(QObject):
     """Antworten der Serversuche zurueck ins Fenster."""
 
-    orte_da = pyqtSignal(list, str)        # Staedte, Fehlergrund
-    treffer_da = pyqtSignal(str, list, str)  # Anlass, Kennungen, Fehlergrund
-    person_fertig = pyqtSignal(str, str, object, str)  # Aktion, Ziel, Ergebnis, Grund
-    person_bild = pyqtSignal(str, str)     # Personenkennung, Pfad zum Bild
-    teilen_fertig = pyqtSignal(str, object, object, str)  # Aktion, Ergebnis, Anhang, Grund
+    # Jede Antwort sagt, von WELCHEM Server sie kommt - sonst landet die
+    # Ortsliste von Server B im Zweig von Server A.
+    orte_da = pyqtSignal(list, str, str)   # Staedte, Fehlergrund, Server
+    treffer_da = pyqtSignal(str, list, str, str)  # Anlass, Kennungen, Grund, Server
+    person_fertig = pyqtSignal(str, str, object, str, str)
+    person_bild = pyqtSignal(str, str, str)  # Person, Pfad, Server
+    teilen_fertig = pyqtSignal(str, object, object, str, str)
 
 
 class _OrteTask(QRunnable):
     """Holt die Ortsliste, ohne das Fenster anzuhalten."""
 
-    def __init__(self, client, signale: _ServerSignale) -> None:
+    def __init__(self, client, signale: _ServerSignale,
+                 server: str = "") -> None:
         super().__init__()
         self.client = client
         self.signale = signale
+        self.server = server
 
     def run(self) -> None:
         orte, grund = [], ""
@@ -107,7 +113,7 @@ class _OrteTask(QRunnable):
             grund = str(exc)
             crashlog.protokolliere("Ortsliste")
         try:
-            self.signale.orte_da.emit(orte, grund)
+            self.signale.orte_da.emit(orte, grund, self.server)
         except RuntimeError:
             pass
 
@@ -115,24 +121,28 @@ class _OrteTask(QRunnable):
 class _GesichtTask(QRunnable):
     """Holt EIN Gesichtsbildchen fuer den Baum."""
 
-    def __init__(self, client, person_id: str, signale: _ServerSignale) -> None:
+    def __init__(self, client, person_id: str, signale: _ServerSignale,
+                 server: str = "") -> None:
         super().__init__()
         self.setAutoDelete(True)
         self.client = client
         self.person_id = person_id
         self.signale = signale
+        self.server = server
 
     def run(self) -> None:
         try:
-            daten = remote_thumbs.fetch_person(self.client, self.person_id)
+            daten = remote_thumbs.fetch_person(self.client, self.person_id,
+                                               self.server)
         except Exception:
             daten = None          # ohne Bild bleibt der Baum eben schlicht
         if not daten:
             return
         try:
             self.signale.person_bild.emit(
-                self.person_id,
-                str(remote_thumbs.person_cache_path(self.person_id)))
+                self.server, self.person_id,
+                str(remote_thumbs.person_cache_path(self.person_id,
+                                                    self.server)))
         except RuntimeError:
             pass
 
@@ -145,7 +155,7 @@ class _TeilenTask(QRunnable):
     """
 
     def __init__(self, client, aktion: str, argumente: dict, anhang,
-                 signale: _ServerSignale) -> None:
+                 signale: _ServerSignale, server: str = "") -> None:
         super().__init__()
         self.setAutoDelete(True)
         self.client = client
@@ -153,6 +163,7 @@ class _TeilenTask(QRunnable):
         self.argumente = dict(argumente)
         self.anhang = anhang
         self.signale = signale
+        self.server = server
 
     def run(self) -> None:
         ergebnis, grund = None, ""
@@ -191,7 +202,7 @@ class _TeilenTask(QRunnable):
             crashlog.protokolliere(f"Teilen: {self.aktion}")
         try:
             self.signale.teilen_fertig.emit(self.aktion, ergebnis,
-                                            self.anhang, grund)
+                                            self.anhang, grund, self.server)
         except RuntimeError:
             pass
 
@@ -206,8 +217,9 @@ class _PersonTask(QRunnable):
     """
 
     def __init__(self, client, aktion: str, ziel_id: str, wert,
-                 signale: _ServerSignale) -> None:
+                 signale: _ServerSignale, server: str = "") -> None:
         super().__init__()
+        self.server = server
         self.client = client
         self.aktion = aktion
         self.ziel_id = ziel_id
@@ -245,7 +257,7 @@ class _PersonTask(QRunnable):
             crashlog.protokolliere("Personen ändern")
         try:
             self.signale.person_fertig.emit(self.aktion, self.ziel_id,
-                                            ergebnis, grund)
+                                            ergebnis, grund, self.server)
         except RuntimeError:
             pass
 
@@ -258,9 +270,10 @@ class _SucheTask(QRunnable):
     """
 
     def __init__(self, client, anlass: str, art: str, wert: str,
-                 signale: _ServerSignale) -> None:
+                 signale: _ServerSignale, server: str = "") -> None:
         super().__init__()
         self.client = client
+        self.server = server
         self.anlass = anlass
         self.art = art
         self.wert = wert
@@ -283,7 +296,8 @@ class _SucheTask(QRunnable):
             grund = str(exc)
             crashlog.protokolliere("Serversuche")
         try:
-            self.signale.treffer_da.emit(self.anlass, kennungen, grund)
+            self.signale.treffer_da.emit(self.anlass, kennungen, grund,
+                                         self.server)
         except RuntimeError:
             pass
 
@@ -295,20 +309,24 @@ class _VorschauTask(QRunnable):
     Luecke aus 0.3.27) - deshalb wird alles gefangen und protokolliert.
     """
 
-    def __init__(self, kennung: str, client, signale: _VorschauSignale) -> None:
+    def __init__(self, kennung: str, client, signale: _VorschauSignale,
+                 server: str = "") -> None:
         super().__init__()
         self.kennung = kennung
         self.client = client
         self.signale = signale
+        self.server = server
 
     def run(self) -> None:
         if self.kennung != self.signale.gewuenscht:
             return          # weitergeblaettert - gar nicht erst holen
         daten = None
         try:
-            daten = remote_thumbs.fetch(self.client, self.kennung, gross=True)
+            daten = remote_thumbs.fetch(self.client, self.kennung, True,
+                                        self.server)
             if not daten:
-                daten = remote_thumbs.fetch(self.client, self.kennung)
+                daten = remote_thumbs.fetch(self.client, self.kennung,
+                                            server=self.server)
         except Exception:
             crashlog.protokolliere("Server-Vorschau")
         try:
@@ -354,6 +372,45 @@ def _freier_name(pfad: Path) -> Path:
 class ServerbilderMixin:
     """Server-Griffe des Hauptfensters. Wird von MainWindow geerbt."""
 
+    # -- Welcher Server? -------------------------------------------------
+
+    def _hauptserver(self):
+        """Der Server, mit dem das Fenster gerade arbeitet.
+
+        ETAPPE 1: immer der erste sichtbare. Baum, Menüs und Dialoge
+        kennen noch keinen zweiten - die Auswahl kommt in Etappe 3.
+        Alles, was in die Datenbank schreibt, geht schon jetzt durch
+        diese Kennung, damit später nur die Oberfläche fehlt.
+        """
+        konten = self.config.sichtbare_server()
+        return konten[0] if konten else None
+
+    def _serverkennung(self) -> str:
+        konto = self._hauptserver()
+        return konto.kennung if konto else ERSTER_SERVER
+
+    def _sichtbare_kennungen(self) -> list[str]:
+        """Kennungen aller nicht ausgeblendeten Server - für die Ansicht."""
+        return [k.kennung for k in self.config.sichtbare_server()]
+
+    def _servername(self, kennung: str) -> str:
+        """Anzeigename eines Servers - leer, wenn es nur EINEN gibt.
+
+        Bei einem einzelnen Server wäre der Name überall nur Beiwerk:
+        es kann ja gar nichts anderes gemeint sein. Erst ab zwei sagt er
+        etwas, und dann steht er in jeder Zeile, die vom Server kommt.
+        """
+        konten = self.config.sichtbare_server()
+        if len(konten) <= 1:
+            return ""
+        for konto in konten:
+            if konto.kennung == kennung:
+                return konto.anzeige
+        # Ein Server, der inzwischen ausgeblendet oder entfernt ist -
+        # seine Bilder stehen unter Umständen noch im Spiegel.
+        konto = self.config.server(kennung)
+        return konto.anzeige if konto else kennung
+
     def _download_remote(self, rows: list[int]) -> None:
         """Originale vom Server holen - nur auf ausdruecklichen Wunsch.
 
@@ -369,22 +426,30 @@ class ServerbilderMixin:
         if not ziel:
             return
 
-        client = ImmichClient(self.config["immich_url"], self.config["immich_key"])
-        try:
-            client.connect()
-        except ImmichError as exc:
-            QMessageBox.critical(self, "Immich nicht erreichbar", str(exc))
+        # Die Zeilen VORHER auflösen: processEvents() unten lässt andere
+        # Meldungen durch, und danach kann dieselbe Zeile etwas anderes sein.
+        eintraege = [self.model.row_data(r) or {} for r in rows]
+        eintraege = [e for e in eintraege if e.get("_remote")]
+        # Jedes Bild kommt von SEINEM Server, nicht vom ersten.
+        clients: dict[str, ImmichClient] = {}
+        for server in self._nach_server(eintraege):
+            client = self._immich_verbunden(server)
+            if client is not None:
+                clients[server] = client
+        if not clients:
             return
 
         geholt, fehler = 0, []
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            for nummer, row in enumerate(rows, start=1):
-                item = self.model.row_data(row) or {}
-                if not item.get("_remote"):
+            for nummer, item in enumerate(eintraege, start=1):
+                client = clients.get(self._server_von(item))
+                if client is None:
+                    fehler.append(f"{item['filename']}: Server nicht erreichbar")
                     continue
                 self.statusBar().showMessage(
-                    f"Lade herunter: {item['filename']} ({nummer} von {len(rows)})")
+                    f"Lade herunter: {item['filename']} "
+                    f"({nummer} von {len(eintraege)})")
                 QApplication.processEvents()
                 try:
                     daten = client.download_original(item["immich_id"])
@@ -413,9 +478,27 @@ class ServerbilderMixin:
 
     # -- Serverbilder: bearbeiten und löschen ---------------------------
 
-    def _immich_verbunden(self) -> ImmichClient | None:
+    def _server_von(self, item: dict) -> str:
+        """Auf welchem Server liegt dieses Serverbild?"""
+        return str(item.get("server") or "") or self._serverkennung()
+
+    def _nach_server(self, eintraege: list[dict]) -> dict[str, list[dict]]:
+        """Serverbilder nach ihrem Server ordnen.
+
+        Eine Immich-Kennung gilt nur dort, wo sie herkommt. An den
+        falschen Server geschickt, trifft sie im besten Fall nichts.
+        """
+        gruppen: dict[str, list[dict]] = {}
+        for eintrag in eintraege:
+            if eintrag.get("_remote") and eintrag.get("immich_id"):
+                gruppen.setdefault(self._server_von(eintrag), []).append(eintrag)
+        return gruppen
+
+    def _immich_verbunden(self, server: str = "") -> ImmichClient | None:
         """Verbundener Client oder None samt Meldung an den Benutzer."""
-        client = ImmichClient(self.config["immich_url"], self.config["immich_key"])
+        konto = self.config.server(server) if server else self._hauptserver()
+        client = (ImmichClient(konto.url, konto.key) if konto
+                  else ImmichClient("", ""))
         if not client.configured:
             QMessageBox.information(self, "Immich",
                                     "Immich ist nicht eingerichtet.")
@@ -431,7 +514,7 @@ class ServerbilderMixin:
         if not erreichbar:
             QMessageBox.critical(
                 self, "Immich nicht erreichbar",
-                f"{self.config['immich_url']} antwortet nicht.\n\n{grund}")
+                f"{konto.url} antwortet nicht.\n\n{grund}")
             return None
         try:
             client.connect()
@@ -455,8 +538,7 @@ class ServerbilderMixin:
                 return None
             self.config["download_dir"] = ziel
 
-        if not any(str(Path(ziel)).startswith(str(Path(lib)))
-                   for lib in self.config.libraries):
+        if not self._in_bibliothek(ziel):
             antwort = QMessageBox.question(
                 self, "Ordner gehört nicht zur Bibliothek",
                 f"{ziel}\n\nDieser Ordner ist keine Bibliothek von Wimmich. "
@@ -489,13 +571,13 @@ class ServerbilderMixin:
         except OSError as exc:
             QMessageBox.critical(self, "Nicht gespeichert", str(exc))
             return None
-        self._indiziere(pfad, item["immich_id"])
+        self._indiziere(pfad, item["immich_id"], self._server_von(item))
         return pfad
 
-    def _indiziere(self, pfad: Path, immich_id: str) -> None:
+    def _indiziere(self, pfad: Path, immich_id: str, server: str) -> None:
         """Frisch geholte Datei sofort in den Index aufnehmen.
 
-        Ohne das müsste erst F5 laufen, bevor das Bild sichtbar wird.
+        Ohne das müsste erst neu eingelesen werden, bevor das Bild sichtbar wird.
         Die Immich-Kennung wird gleich mit eingetragen - dadurch fällt
         das Bild aus „Nur auf dem Server" heraus (dort steht nur, wozu
         es KEINE lokale Datei gibt) und wird beim nächsten Abgleich
@@ -518,7 +600,7 @@ class ServerbilderMixin:
             except Exception:
                 meta = {}
         self.db.store_metadata(photo_id, meta or {})
-        self.db.set_immich(photo_id, immich_id)
+        self.db.set_immich(str(pfad), server, immich_id)
         self.db.commit()
 
     def _serverbild_bearbeiten(self, row: int) -> None:
@@ -533,7 +615,7 @@ class ServerbilderMixin:
         item = self.model.row_data(row) or {}
         if not item.get("_remote"):
             return
-        client = self._immich_verbunden()
+        client = self._immich_verbunden(self._server_von(item))
         if client is None:
             return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -580,21 +662,64 @@ class ServerbilderMixin:
         if antwort != QMessageBox.StandardButton.Yes:
             return
 
-        client = self._immich_verbunden()
-        if client is None:
+        geloescht = endgueltig = 0
+        for server, gruppe in self._nach_server(eintraege).items():
+            client = self._immich_verbunden(server)
+            if client is None:
+                continue           # die übrigen Server kommen trotzdem dran
+            kennungen = [e["immich_id"] for e in gruppe]
+            ergebnis = self._auf_server_loeschen(client, server, kennungen)
+            if not ergebnis:
+                continue
+            self.db.forget_remote(kennungen, server)
+            if ergebnis == "endgueltig":
+                endgueltig += len(kennungen)
+            else:
+                geloescht += len(kennungen)
+        if not geloescht and not endgueltig:
             return
-        try:
-            client.delete_assets(ids)
-        except ImmichError as exc:
-            QMessageBox.critical(self, "Nicht gelöscht", str(exc))
-            return
-        self.db.forget_remote(ids)
         if self.in_loupe:
             self._show_grid()
         self._refresh_view()
-        self.statusBar().showMessage(
-            f"{len(ids)} Aufnahme(n) auf dem Server gelöscht "
-            "(Papierkorb von Immich)", 8000)
+        teile = []
+        if geloescht:
+            teile.append(f"{geloescht} Aufnahme(n) auf dem Server gelöscht "
+                         "(Papierkorb von Immich)")
+        if endgueltig:
+            teile.append(f"{endgueltig} Aufnahme(n) endgültig gelöscht")
+        self.statusBar().showMessage(", ".join(teile), 8000)
+
+    def _auf_server_loeschen(self, client: ImmichClient, server: str,
+                             kennungen: list[str]) -> str:
+        """Ergebnis: "papierkorb", "endgueltig" oder "" (nichts gelöscht).
+
+        Endgültig wird nur gelöscht, wenn Harald das ausdrücklich sagt.
+        Bis 0.4.2 tat Wimmich es bei jeder Antwort 400 von allein.
+        """
+        name = self._servername(server) or "Der Server"
+        try:
+            client.delete_assets(kennungen)
+            return "papierkorb"
+        except ImmichError as exc:
+            if getattr(exc, "status", 0) != 400:
+                QMessageBox.critical(self, "Nicht gelöscht", str(exc))
+                return ""
+            grund = str(exc)
+        antwort = QMessageBox.question(
+            self, "Endgültig löschen?",
+            f"{name} hat das Verschieben in den Papierkorb abgelehnt:\n"
+            f"{grund}\n\n{len(kennungen)} Aufnahme(n) stattdessen ENDGÜLTIG "
+            "löschen? Das lässt sich nicht zurücknehmen.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if antwort != QMessageBox.StandardButton.Yes:
+            return ""
+        try:
+            client.delete_assets(kennungen, endgueltig=True)
+        except ImmichError as exc:
+            QMessageBox.critical(self, "Nicht gelöscht", str(exc))
+            return ""
+        return "endgueltig"
 
     def _load_remote_loupe(self, row: int, item: dict) -> None:
         """Grossansicht eines Bildes, das nur auf dem Server liegt.
@@ -629,10 +754,11 @@ class ServerbilderMixin:
         # nicht erreichbarer Server hat frueher das ganze Fenster
         # angehalten, weil hier auf die Zeitgrenze gewartet wurde.
         kennung = item["immich_id"]
+        quelle = item.get("server", "") or self._serverkennung()
         self._remote_wartet = kennung
         bild = None
-        for daten in (remote_thumbs.cached(kennung, gross=True),
-                      remote_thumbs.cached(kennung, gross=False)):
+        for daten in (remote_thumbs.cached(kennung, True, quelle),
+                      remote_thumbs.cached(kennung, False, quelle)):
             if not daten:
                 continue
             versuch = previews.lade_qimage_aus_bytes(daten)
@@ -654,8 +780,9 @@ class ServerbilderMixin:
         # Auftraege in der Warteschlange erledigen sich von selbst: sie
         # sehen beim Start, dass ein anderes Bild gefragt ist.
         self._vorschau_signale.gewuenscht = kennung
-        client = getattr(self.model, "_immich_client", None)
-        self._pool.start(_VorschauTask(kennung, client, self._vorschau_signale))
+        client = self.model.client_fuer(quelle)
+        self._pool.start(_VorschauTask(kennung, client, self._vorschau_signale,
+                                       quelle))
 
         # Spaeter Import: mainwindow laedt DIESE Datei, ein Import oben
         # waere ein Kreis. Zur Aufrufzeit ist alles fertig geladen.
@@ -706,33 +833,45 @@ class ServerbilderMixin:
         Client wird NUR fuer Vorschauen benutzt; Originale holt allein
         _download_remote() auf ausdruecklichen Wunsch.
         """
-        url, key = self.config["immich_url"], self.config["immich_key"]
-        self.model._immich_client = None
-        if not (url and key):
-            return
+        self.model._immich_clients = {}
         # NICHT hier verbinden: das lief im Fensterfaden und hielt beim
         # Start alles an, solange der Server nicht antwortete. Die
         # Vorabpruefung und das Verbinden laufen im Hintergrund; bis sie
-        # durch sind, zeigt Wimmich einfach die lokalen Bilder.
-        self._pool.start(_ClientTask(url, key, self._vorschau_signale))
+        # durch sind, zeigt Wimmich einfach die lokalen Bilder. Je
+        # sichtbarem Server eine eigene Aufgabe: ein hängender Server
+        # darf die anderen nicht aufhalten.
+        for konto in self.config.sichtbare_server():
+            self._pool.start(_ClientTask(konto.url, konto.key,
+                                         self._vorschau_signale,
+                                         konto.kennung))
 
-    def _client_da(self, client, grund: str) -> None:
+    def _client_da(self, client, grund: str, server: str) -> None:
         """Ergebnis der Hintergrundpruefung uebernehmen."""
-        self.model._immich_client = client
+        server = server or self._serverkennung()
+        self.model.setze_client(server, client)
+        konto = self.config.server(server)
+        name = konto.anzeige if konto else server
         if client is None and grund:
-            self.sync_label.setText(f"Server nicht erreichbar: {grund}")
+            mehrere = len(self.config.sichtbare_server()) > 1
+            self.sync_label.setText(
+                f"{name} nicht erreichbar: {grund}" if mehrere
+                else f"Server nicht erreichbar: {grund}")
             self.sync_label.setVisible(True)
-        elif client is not None:
+        elif client is not None and not any(
+                self.model.client_fuer(k.kennung) is None
+                for k in self.config.sichtbare_server()):
+            # Erst wenn ALLE stehen, ist die Meldung erledigt.
             self.sync_label.setVisible(False)
-        self._serversuche_freigeben(client is not None)
+        self._serversuche_freigeben(server, client is not None)
         if client is not None:
-            self._orte_holen()
+            self._orte_holen(server)
 
     # -- Teilen -----------------------------------------------------------
 
     def _album_link(self, album_id: str) -> None:
         """Öffentlichen Link für ein Album anlegen."""
-        client = self.model._immich_client
+        quelle = self.db.album_server(album_id) or self._serverkennung()
+        client = self.model.client_fuer(quelle)
         if client is None:
             return
         album = self.db.album(album_id)
@@ -751,11 +890,12 @@ class ServerbilderMixin:
         self._pool.start(_TeilenTask(
             client, "link_neu",
             dict(album_id=album["immich_id"], **dialog.werte()),
-            None, self._server_signale))
+            None, self._server_signale, quelle))
 
     def _album_an_konto(self, album_id: str) -> None:
         """Album einem anderen Konto desselben Servers geben."""
-        client = self.model._immich_client
+        quelle = self.db.album_server(album_id) or self._serverkennung()
+        client = self.model.client_fuer(quelle)
         if client is None:
             return
         album = self.db.album(album_id)
@@ -772,24 +912,38 @@ class ServerbilderMixin:
         self.statusBar().showMessage("Konten werden geholt …", 5000)
         self._pool.start(_TeilenTask(client, "nutzer", {},
                                      (album["immich_id"], album["name"]),
-                                     self._server_signale))
+                                     self._server_signale, quelle))
 
     def _freigaben_zeigen(self) -> None:
-        """Alle Links auflisten - zum Kopieren und Zurücknehmen."""
-        client = self.model._immich_client
-        if client is None:
+        """Alle Links auflisten - zum Kopieren und Zurücknehmen.
+
+        Bei mehreren Servern wird jeder gefragt: eine Freigabe kennt nur
+        der Server, auf dem sie liegt.
+        """
+        kennungen = [k.kennung for k in self.config.sichtbare_server()
+                     if self.model.client_fuer(k.kennung) is not None]
+        if not kennungen:
             QMessageBox.information(
                 self, "Freigaben",
                 "Dafür braucht Wimmich eine Verbindung zu Immich.")
             return
         self.statusBar().showMessage("Freigaben werden geholt …", 5000)
-        self._pool.start(_TeilenTask(client, "links", {}, None,
-                                     self._server_signale))
+        for kennung in kennungen:
+            self._pool.start(_TeilenTask(self.model.client_fuer(kennung),
+                                         "links", {}, None,
+                                         self._server_signale, kennung))
 
-    def _teilen_fertig(self, aktion: str, ergebnis, anhang, grund: str) -> None:
-        client = self.model._immich_client
+    def _teilen_fertig(self, aktion: str, ergebnis, anhang, grund: str,
+                       server: str = "") -> None:
+        server = server or self._serverkennung()
+        client = self.model.client_fuer(server)
         if grund:
             QMessageBox.warning(self, "Teilen", grund)
+            return
+        if client is None and aktion in ("link_neu", "nutzer", "links"):
+            # Zwischen Frage und Antwort ausgeblendet oder weggefallen
+            QMessageBox.warning(self, "Teilen",
+                                "Der Server ist nicht mehr erreichbar.")
             return
         if aktion == "link_neu":
             LinkFertigDialog(client.freigabe_url(ergebnis),
@@ -813,7 +967,7 @@ class ServerbilderMixin:
             self._pool.start(_TeilenTask(
                 client, "album_teilen",
                 {"album_id": album_id, "nutzer_ids": ids, "rolle": rolle},
-                None, self._server_signale))
+                None, self._server_signale, server))
         elif aktion == "album_teilen":
             gelungen, _ = ergebnis
             self.statusBar().showMessage(
@@ -826,14 +980,14 @@ class ServerbilderMixin:
             if not weg:
                 return
             self._pool.start(_TeilenTask(client, "links_weg", {"ids": weg},
-                                         None, self._server_signale))
+                                         None, self._server_signale, server))
         elif aktion == "links_weg":
             self.statusBar().showMessage(
                 f"{len(ergebnis)} Freigabe(n) zurückgenommen", 8000)
 
     # -- Personen verwalten ---------------------------------------------
 
-    def _gesichter_holen(self) -> None:
+    def _gesichter_holen(self, server: str = "") -> None:
         """Fuer jede BENANNTE Person das Bildchen an den Baum haengen.
 
         Schon geholte Symbole liegen in `_gesicht_cache` und werden
@@ -841,28 +995,43 @@ class ServerbilderMixin:
         jedem Abgleich, nach jedem Umbenennen) fuer jede Person wieder
         eine Aufgabe an, nur um dieselbe Datei noch einmal zu lesen.
         """
-        client = self.model._immich_client
-        for i in range(self._people_root.childCount()):
-            eintrag = self._people_root.child(i)
-            daten = eintrag.data(0, Qt.ItemDataRole.UserRole)
-            if not daten or daten[0] != "person":
+        kennungen = ([server] if server
+                     else list(self._people_roots.keys()))
+        for kennung in kennungen:
+            wurzel = self._people_roots.get(kennung)
+            if wurzel is None:
                 continue
-            symbol = self._gesicht_cache.get(daten[1])
-            if symbol is not None:
-                eintrag.setIcon(0, symbol)
-            elif client is not None:
-                self._pool.start(_GesichtTask(client, daten[1],
-                                              self._server_signale))
+            client = self.model.client_fuer(kennung)
+            for i in range(wurzel.childCount()):
+                eintrag = wurzel.child(i)
+                daten = eintrag.data(0, Qt.ItemDataRole.UserRole)
+                if not daten or daten[0] != "person":
+                    continue
+                symbol = self._gesicht_cache.get((kennung, daten[1]))
+                if symbol is not None:
+                    eintrag.setIcon(0, symbol)
+                elif client is not None:
+                    self._pool.start(_GesichtTask(client, daten[1],
+                                                  self._server_signale,
+                                                  kennung))
 
-    def _person_bild(self, person_id: str, pfad: str) -> None:
-        """Bildchen merken und an den passenden Baumeintrag haengen."""
+    def _person_bild(self, server: str, person_id: str, pfad: str) -> None:
+        """Bildchen merken und an den passenden Baumeintrag haengen.
+
+        Der Cache ist nach (Server, Person) geordnet: zwei Server können
+        dieselbe Personenkennung führen, das Gesicht dahinter wäre aber
+        ein anderes.
+        """
         from PyQt6.QtGui import QIcon
         symbol = QIcon(pfad)
         if symbol.isNull():
             return
-        self._gesicht_cache[person_id] = symbol
-        for i in range(self._people_root.childCount()):
-            eintrag = self._people_root.child(i)
+        self._gesicht_cache[(server, person_id)] = symbol
+        wurzel = self._people_roots.get(server)
+        if wurzel is None:
+            return
+        for i in range(wurzel.childCount()):
+            eintrag = wurzel.child(i)
             daten = eintrag.data(0, Qt.ItemDataRole.UserRole)
             if daten and daten[0] == "person" and daten[1] == person_id:
                 eintrag.setIcon(0, symbol)
@@ -875,7 +1044,8 @@ class ServerbilderMixin:
         return "(unbekannt)"
 
     def _person_umbenennen(self, person_id: str) -> None:
-        client = self.model._immich_client
+        quelle = self.db.person_server(person_id) or self._serverkennung()
+        client = self.model.client_fuer(quelle)
         if client is None:
             return
         alt = self._person_name(person_id)
@@ -888,7 +1058,7 @@ class ServerbilderMixin:
         self.statusBar().showMessage(
             f"\u201e{alt}\u201c wird umbenannt …", 5000)
         self._pool.start(_PersonTask(client, "umbenennen", person_id, name,
-                                     self._server_signale))
+                                     self._server_signale, quelle))
 
     def _person_zusammenfuehren(self, ziel_id: str) -> None:
         """Andere Personen in DIESE hineinziehen.
@@ -897,11 +1067,14 @@ class ServerbilderMixin:
         gewaehlte Person geht darin auf. Immich macht es genauso -
         POST /people/{ziel}/merge mit den Quellen im Rumpf.
         """
-        client = self.model._immich_client
+        quelle = self.db.person_server(ziel_id) or self._serverkennung()
+        client = self.model.client_fuer(quelle)
         if client is None:
             return
         ziel = self._person_name(ziel_id)
-        andere = [(row["id"], row["name"]) for row in self.db.people()
+        # Nur Personen DESSELBEN Servers: Immich kann nichts
+        # zusammenführen, was es bei ihm gar nicht gibt.
+        andere = [(row["id"], row["name"]) for row in self.db.people(server=quelle)
                   if row["id"] != ziel_id and row["name"]]
         if not andere:
             QMessageBox.information(
@@ -926,9 +1099,10 @@ class ServerbilderMixin:
             return
         self.statusBar().showMessage("Personen werden zusammengeführt …", 5000)
         self._pool.start(_PersonTask(client, "zusammenfuehren", ziel_id,
-                                     [quelle], self._server_signale))
+                                     [quelle], self._server_signale,
+                                     self.db.person_server(ziel_id)))
 
-    def _gesicht_einordnen(self, person_id: str) -> None:
+    def _gesicht_einordnen(self, person_id: str, server: str = "") -> None:
         """Ein unbenanntes Gesicht in eine BENANNTE Person schieben.
 
         Umgekehrte Richtung zum Baum: hier ist die angeklickte Kachel die
@@ -936,10 +1110,14 @@ class ServerbilderMixin:
         namenlose Haeufchen erst benennen, nur um es gleich wieder
         verschwinden zu lassen.
         """
-        client = self.model._immich_client
+        quelle = (server or self.db.person_server(person_id)
+                  or self._serverkennung())
+        client = self.model.client_fuer(quelle)
         if client is None:
             return
-        benannte = [(row["id"], row["name"]) for row in self.db.people()
+        # Nur Personen DESSELBEN Servers - wie beim Zusammenführen.
+        benannte = [(row["id"], row["name"])
+                    for row in self.db.people(server=quelle)
                     if row["name"]]
         if not benannte:
             QMessageBox.information(
@@ -956,7 +1134,7 @@ class ServerbilderMixin:
         ziel = next(i for i, n in benannte if n == wahl)
         self.statusBar().showMessage("Gesicht wird eingeordnet …", 5000)
         self._pool.start(_PersonTask(client, "zusammenfuehren", ziel,
-                                     [person_id], self._server_signale))
+                                     [person_id], self._server_signale, quelle))
 
     def _person_fertig(self, aktion: str, ziel_id: str, ergebnis,
                        grund: str) -> None:
@@ -981,45 +1159,59 @@ class ServerbilderMixin:
 
     # -- Serversuche ----------------------------------------------------
 
-    def _serversuche_freigeben(self, an: bool) -> None:
-        """Suchfeld und Erkunden-Zweig sperren, wenn kein Server da ist.
+    def _serversuche_freigeben(self, server: str, an: bool) -> None:
+        """Erkunden-Zweig EINES Servers sperren, wenn er nicht antwortet.
 
         Ausgrauen statt still leer lassen: eine leere Ortsliste sieht
-        sonst aus, als gaebe es keine Aufnahmen aus Cannes.
+        sonst aus, als gaebe es keine Aufnahmen aus Cannes. Das Suchfeld
+        ist gemeinsam - es bleibt frei, solange IRGENDEIN Server
+        antwortet.
         """
-        self.server_suche.setEnabled(an)
+        irgendeiner = any(self.model.client_fuer(k.kennung) is not None
+                          for k in self.config.sichtbare_server())
+        self.server_suche.setEnabled(irgendeiner)
         self.server_suche.setPlaceholderText(
-            "Auf dem Server suchen …" if an
+            "Auf dem Server suchen …" if irgendeiner
             else "Serversuche: kein Server erreichbar")
-        self._explore_root.setDisabled(not an)
-        if not an:
-            self._places_root.takeChildren()
-            hinweis = QTreeWidgetItem(["— Server nicht erreichbar —"])
-            hinweis.setData(0, Qt.ItemDataRole.UserRole, None)
-            hinweis.setFlags(Qt.ItemFlag.NoItemFlags)
-            self._places_root.addChild(hinweis)
-
-    def _orte_holen(self) -> None:
-        client = getattr(self.model, "_immich_client", None)
-        if client is None:
+        zweig = self._explore_roots.get(server)
+        if zweig is None:
             return
-        self._pool.start(_OrteTask(client, self._server_signale))
+        zweig.setDisabled(not an)
+        if not an:
+            orte = self._places_roots.get(server)
+            if orte is not None:
+                orte.takeChildren()
+                hinweis = QTreeWidgetItem(["— Server nicht erreichbar —"])
+                hinweis.setData(0, Qt.ItemDataRole.UserRole, None)
+                hinweis.setFlags(Qt.ItemFlag.NoItemFlags)
+                orte.addChild(hinweis)
 
-    def _orte_da(self, orte: list, grund: str) -> None:
-        """Ortsliste in den Baum haengen."""
+    def _orte_holen(self, server: str = "") -> None:
+        for kennung in ([server] if server
+                        else list(self._places_roots.keys())):
+            client = self.model.client_fuer(kennung)
+            if client is not None:
+                self._pool.start(_OrteTask(client, self._server_signale,
+                                           kennung))
+
+    def _orte_da(self, orte: list, grund: str, server: str) -> None:
+        """Ortsliste in den Baum haengen - in den Zweig ihres Servers."""
+        wurzel = self._places_roots.get(server)
+        if wurzel is None:
+            return                # Server inzwischen ausgeblendet
         gewaehlt = self._selection
-        self._places_root.takeChildren()
+        wurzel.takeChildren()
         for ort in orte:
             eintrag = QTreeWidgetItem([ort])
-            eintrag.setData(0, Qt.ItemDataRole.UserRole, ("ort", ort))
-            self._places_root.addChild(eintrag)
+            eintrag.setData(0, Qt.ItemDataRole.UserRole, ("ort", ort, server))
+            wurzel.addChild(eintrag)
         if not orte:
             hinweis = QTreeWidgetItem(
                 [f"— {grund} —" if grund else "— keine Orte gefunden —"])
             hinweis.setData(0, Qt.ItemDataRole.UserRole, None)
             hinweis.setFlags(Qt.ItemFlag.NoItemFlags)
-            self._places_root.addChild(hinweis)
-        self._places_root.setExpanded(False)
+            wurzel.addChild(hinweis)
+        wurzel.setExpanded(False)
         self._auswahl_wiederherstellen(gewaehlt)
 
     def _server_suche_starten(self) -> None:
@@ -1027,50 +1219,102 @@ class ServerbilderMixin:
         text = self.server_suche.text().strip()
         if not text:
             return
-        client = getattr(self.model, "_immich_client", None)
-        if client is None:
+        if not any(self.model.client_fuer(k.kennung) is not None
+                   for k in self.config.sichtbare_server()):
             self.statusBar().showMessage(
                 "Für die Serversuche muss Immich erreichbar sein.", 5000)
             return
-        self._selection = ("suche", text)
+        self._selection = ("suche", text, "")
         self.tree.clearSelection()
         self._serversuche_ausloesen("klug", text)
 
-    def _serversuche_ausloesen(self, art: str, wert: str) -> None:
-        """Frage abschicken und so lange den Wartehinweis zeigen."""
-        client = getattr(self.model, "_immich_client", None)
-        if client is None:
-            self._server_treffer = []
+    def _serversuche_ausloesen(self, art: str, wert: str,
+                               server: str = "") -> None:
+        """Frage abschicken und so lange den Wartehinweis zeigen.
+
+        Ohne Server wird JEDER sichtbare gefragt und die Treffer werden
+        eingefädelt - dieselbe Regel wie in „Alle Fotos". Mit Server
+        (Klick auf einen Ort) nur dieser eine: der Ort steht in genau
+        seinem Zweig.
+        """
+        kennungen = ([server] if server
+                     else [k.kennung for k in self.config.sichtbare_server()])
+        gefragt = [k for k in kennungen
+                   if self.model.client_fuer(k) is not None]
+        wartet_schon = bool(self._such_anlass)
+        if not gefragt:
+            if wartet_schon:
+                self._such_anlass = ""
+                QApplication.restoreOverrideCursor()
+            self._server_treffer = {}
             self._refresh_view()
             return
         self._such_anlass = f"{art}:{wert}"
+        self._such_offen = set(gefragt)
+        self._server_treffer = {}
+        # Je Server der Grund, warum nichts kam. Ein einzelner Grund
+        # reichte nicht: bei zwei Servern überschrieb die zweite Antwort
+        # die erste, und in der Meldung stand der falsche.
+        self._such_fehler = {}
         self.statusBar().showMessage(f"Server wird gefragt: {wert} …", 0)
-        QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
-        self._pool.start(_SucheTask(client, self._such_anlass, art, wert,
-                                    self._server_signale))
+        # Qt STAPELT die Wartezeiger. Läuft schon eine Suche, steht er
+        # bereits - ein zweiter bliebe nach der Antwort für immer stehen.
+        if not wartet_schon:
+            QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
+        for kennung in gefragt:
+            self._pool.start(_SucheTask(self.model.client_fuer(kennung),
+                                        self._such_anlass, art, wert,
+                                        self._server_signale, kennung))
 
-    def _treffer_da(self, anlass: str, kennungen: list, grund: str) -> None:
-        """Antwort des Servers - nur uebernehmen, wenn sie noch gilt."""
+    def _treffer_da(self, anlass: str, kennungen: list, grund: str,
+                    server: str) -> None:
+        """Antwort EINES Servers - nur uebernehmen, wenn sie noch gilt."""
         if anlass != getattr(self, "_such_anlass", ""):
             return
+        self._such_offen.discard(server)
+        if kennungen:
+            self._server_treffer[server] = list(kennungen)
+        if grund:
+            self._such_fehler[server] = grund
+        if self._such_offen:
+            return                # auf die übrigen Server warten
         QApplication.restoreOverrideCursor()
         self._such_anlass = ""
-        self._server_treffer = list(kennungen)
-        if grund:
-            self.statusBar().showMessage(f"Serversuche fehlgeschlagen: {grund}",
-                                         8000)
-        else:
-            self.statusBar().showMessage(
-                f"{len(kennungen)} Treffer auf dem Server", 5000)
+        gesamt = sum(len(v) for v in self._server_treffer.values())
+        self.statusBar().showMessage(self._suchbilanz(gesamt), 8000)
+        self.server_suche.setToolTip(self._suchbilanz(gesamt))
         self._refresh_view()
+
+    def _suchbilanz(self, gesamt: int) -> str:
+        """Wer hat wie viel geliefert - und wer gar nichts.
+
+        Offener Punkt vom 18.08.2026: das Suchfeld sagte nicht, welcher
+        Server geantwortet hat. Bei EINEM Server bleibt es beim kurzen
+        Satz von früher - dort ist die Frage sinnlos.
+        """
+        einzeln = len(self.config.sichtbare_server()) <= 1
+        if einzeln:
+            grund = next(iter(self._such_fehler.values()), "")
+            if grund and not gesamt:
+                return f"Serversuche fehlgeschlagen: {grund}"
+            return f"{gesamt} Treffer auf dem Server"
+        teile = [f"{self._servername(k)} {len(v)}"
+                 for k, v in sorted(self._server_treffer.items()) if v]
+        text = f"{gesamt} Treffer"
+        if teile:
+            text += ": " + ", ".join(teile)
+        for kennung, grund in sorted(self._such_fehler.items()):
+            text += f" — {self._servername(kennung)}: {grund}"
+        return text
 
     def _apply_sync_settings(self) -> None:
         """Zeitgeber nach den Einstellungen an- oder abschalten."""
-        auto = (bool(self.config["immich_auto"])
-                and bool(self.config["immich_url"])
-                and bool(self.config["immich_key"]))
+        konten = [k for k in self.config.sichtbare_server() if k.auto]
+        auto = bool(konten)
         if auto:
-            minutes = max(1, int(self.config["immich_interval_min"]))
+            # Der kürzeste Wunsch gewinnt - ein Lauf klappert ohnehin
+            # alle Server nacheinander ab.
+            minutes = max(1, min(int(k.interval_min) for k in konten))
             self._sync_timer.start(minutes * 60 * 1000)
         else:
             self._sync_timer.stop()
@@ -1079,7 +1323,7 @@ class ServerbilderMixin:
         """Regelmäßiger Durchlauf. Still: keine Fenster, keine Störung."""
         if self._sync_thread is not None or self._scan_thread is not None:
             return
-        if not (self.config["immich_url"] and self.config["immich_key"]):
+        if not self.config.sichtbare_server():
             return
         self._start_sync(quiet=True)
 
@@ -1091,7 +1335,15 @@ class ServerbilderMixin:
             if not quiet:
                 self.statusBar().showMessage("Der Abgleich läuft bereits", 3000)
             return
-        if not (self.config["immich_url"] and self.config["immich_key"]):
+        if self._verschiebe_thread is not None:
+            # Der Abgleich trüge Kennungen unter Pfaden ein, die es im
+            # nächsten Augenblick nicht mehr gibt.
+            if not quiet:
+                self.statusBar().showMessage(
+                    "Erst ist der Umzug fertig, dann wird abgeglichen.", 4000)
+            return
+        konten = self.config.sichtbare_server()
+        if not konten:
             if not quiet:
                 self._open_settings()
             return
@@ -1099,9 +1351,9 @@ class ServerbilderMixin:
 
         thread = QThread(self)
         worker = SyncWorker(
-            self.config["immich_url"], self.config["immich_key"],
-            upload=bool(self.config["immich_upload"]),
-            fetch_people=bool(self.config["immich_people"]),
+            konten,
+            {k.kennung: self.config.ordner_fuer_server(k.kennung)
+             for k in konten},
         )
         worker.moveToThread(thread)
         thread.started.connect(worker.run)

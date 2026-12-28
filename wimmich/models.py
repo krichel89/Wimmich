@@ -66,8 +66,12 @@ def tagestitel(taken: str) -> str:
 
 
 class _ThumbSignals(QObject):
-    done = pyqtSignal(int, str)   # Zeilennummer, Cache-Pfad
-    fail = pyqtSignal(int)
+    ansicht = 0          # wird bei jedem Ansichtswechsel hochgezählt
+
+    # Die erste Zahl ist die laufende Nummer der ANSICHT: nach einem
+    # Wechsel bedeutet dieselbe Zeile ein anderes Bild.
+    done = pyqtSignal(int, int, str)   # Ansicht, Zeile, Cache-Pfad
+    fail = pyqtSignal(int, int)        # Ansicht, Zeile
 
 
 class _ThumbTask(QRunnable):
@@ -76,6 +80,7 @@ class _ThumbTask(QRunnable):
                  steps: str | None = None) -> None:
         super().__init__()
         self.setAutoDelete(True)
+        self.ansicht = signals.ansicht
         self._args = (row, path, mtime, filesize, edge, exiftool, steps)
         self._signals = signals
 
@@ -90,34 +95,36 @@ class _ThumbTask(QRunnable):
             # immer grau. Genau deshalb hier protokollieren.
             from . import crashlog
             crashlog.protokolliere(f"Vorschau fehlgeschlagen: {path}")
-            self._signals.fail.emit(row)
+            self._signals.fail.emit(self.ansicht, row)
             return
         if result is None:
-            self._signals.fail.emit(row)
+            self._signals.fail.emit(self.ansicht, row)
         else:
-            self._signals.done.emit(row, str(result))
+            self._signals.done.emit(self.ansicht, row, str(result))
 
 
 class _PersonThumbTask(QRunnable):
     """Holt das Gesichtsbildchen einer Person fuer die Rasterkachel."""
 
-    def __init__(self, row: int, person_id: str, client, signals) -> None:
+    def __init__(self, row: int, person_id: str, client, signals,
+                 server: str = "") -> None:
         super().__init__()
         self.setAutoDelete(True)
-        self._args = (row, person_id, client)
+        self.ansicht = signals.ansicht
+        self._args = (row, person_id, client, server)
         self._signals = signals
 
     def run(self) -> None:
-        row, person_id, client = self._args
+        row, person_id, client, server = self._args
         try:
-            daten = remote_thumbs.fetch_person(client, person_id)
+            daten = remote_thumbs.fetch_person(client, person_id, server)
         except Exception:            # Netzfehler darf keine Kachel killen
             daten = None
         if daten:
             self._signals.done.emit(
-                row, str(remote_thumbs.person_cache_path(person_id)))
+                self.ansicht, row, str(remote_thumbs.person_cache_path(person_id, server)))
         else:
-            self._signals.fail.emit(row)
+            self._signals.fail.emit(self.ansicht, row)
 
 
 class _RemoteThumbTask(QRunnable):
@@ -128,22 +135,25 @@ class _RemoteThumbTask(QRunnable):
     liefern muss.
     """
 
-    def __init__(self, row: int, immich_id: str, client, signals) -> None:
+    def __init__(self, row: int, immich_id: str, client, signals,
+                 server: str = "") -> None:
         super().__init__()
         self.setAutoDelete(True)
-        self._args = (row, immich_id, client)
+        self.ansicht = signals.ansicht
+        self._args = (row, immich_id, client, server)
         self._signals = signals
 
     def run(self) -> None:
-        row, immich_id, client = self._args
+        row, immich_id, client, server = self._args
         try:
-            daten = remote_thumbs.fetch(client, immich_id)
+            daten = remote_thumbs.fetch(client, immich_id, server=server)
         except Exception:            # Netzfehler darf keine Kachel killen
             daten = None
         if daten:
-            self._signals.done.emit(row, str(remote_thumbs.cache_path(immich_id)))
+            self._signals.done.emit(
+                self.ansicht, row, str(remote_thumbs.cache_path(immich_id, server=server)))
         else:
-            self._signals.fail.emit(row)
+            self._signals.fail.emit(self.ansicht, row)
 
 
 class PhotoModel(QAbstractListModel):
@@ -165,7 +175,10 @@ class PhotoModel(QAbstractListModel):
         self._pixmaps: dict[int, QPixmap] = {}
         self._requested: set[int] = set()
         self._thumb_edge = thumb_edge
-        self._immich_client = None
+        # Je Serverkennung ein verbundener Client. Eine Kachel weiß aus
+        # ihrer Zeile, zu welchem Server sie gehört - ohne das bekäme
+        # Server B die Vorschauen von Server A.
+        self._immich_clients: dict[str, object] = {}
         self._remote_fehler: dict[int, float] = {}
         self._exiftool = exiftool
 
@@ -222,6 +235,8 @@ class PhotoModel(QAbstractListModel):
                zusatz: list[dict] | None = None,
                sortschluessel=None, desc: bool = False) -> None:
         self.beginResetModel()
+        self._signals.ansicht += 1       # verspätete Kacheln verfallen
+        self._remote_fehler.clear()
         self._rows = []
         self._pixmaps.clear()
         self._requested.clear()
@@ -341,6 +356,26 @@ class PhotoModel(QAbstractListModel):
         while not self._erschoepft:
             self._nachladen(self.CHUNK * 4)
 
+    def client_fuer(self, server: str):
+        """Verbundener Client eines Servers, sonst None.
+
+        Ohne Angabe (alte Zeilen, Gesichter ohne Serverspalte) wird der
+        einzige vorhandene Client genommen - solange es genau einen
+        gibt, ist er eindeutig.
+        """
+        if server:
+            return self._immich_clients.get(server)
+        if len(self._immich_clients) == 1:
+            return next(iter(self._immich_clients.values()))
+        return None
+
+    def setze_client(self, server: str, client) -> None:
+        """Client eines Servers eintragen oder (mit None) vergessen."""
+        if client is None:
+            self._immich_clients.pop(server, None)
+        else:
+            self._immich_clients[server] = client
+
     def row_data(self, row: int) -> dict | None:
         if 0 <= row < len(self._rows):
             return self._rows[row]
@@ -381,6 +416,8 @@ class PhotoModel(QAbstractListModel):
             # Die Ausrichtung ist in width/height schon eingerechnet
             # (exif.read_fast dreht 90°-Aufnahmen), deshalb reicht die
             # rohe Rechnung.
+            if item.get("_aspekt"):
+                return item["_aspekt"]       # bearbeitet: Maß der Kachel
             breite = item.get("width") or 0
             hoehe = item.get("height") or 0
             try:
@@ -433,6 +470,7 @@ class PhotoModel(QAbstractListModel):
             if pfad in geaendert:
                 self._pixmaps.pop(row, None)
                 self._requested.discard(row)
+                item.pop("_aspekt", None)
         if self._rows:
             self.dataChanged.emit(
                 self.index(0, 0), self.index(len(self._rows) - 1, 0),
@@ -463,7 +501,9 @@ class PhotoModel(QAbstractListModel):
                     self._requested.discard(row)
                     return self._placeholder
                 self._pool.start(_PersonThumbTask(
-                    row, item["person_id"], self._immich_client, self._signals))
+                    row, item["person_id"],
+                    self.client_fuer(item.get("server", "")), self._signals,
+                    item.get("server", "")))
                 return self._placeholder
             if item.get("_remote"):
                 letzter = self._remote_fehler.get(row)
@@ -471,7 +511,9 @@ class PhotoModel(QAbstractListModel):
                     self._requested.discard(row)   # spaeter noch einmal
                     return self._placeholder
                 self._pool.start(_RemoteThumbTask(
-                    row, item["immich_id"], self._immich_client, self._signals))
+                    row, item["immich_id"],
+                    self.client_fuer(item.get("server", "")), self._signals,
+                    item.get("server", "")))
                 return self._placeholder
             # thumb_path zeigt bei Stapeln auf das JPEG - das spart das
             # Entwickeln der RAW-Datei für die Kachel
@@ -485,7 +527,9 @@ class PhotoModel(QAbstractListModel):
             ))
         return self._placeholder
 
-    def _thumb_ready(self, row: int, cache_file: str) -> None:
+    def _thumb_ready(self, ansicht: int, row: int, cache_file: str) -> None:
+        if ansicht != self._signals.ansicht:
+            return
         pixmap = previews.pixmap_aus_datei(cache_file)
         self._merke_vorschau(row, pixmap)
         self._masse_nachtragen(row, pixmap)
@@ -532,6 +576,12 @@ class PhotoModel(QAbstractListModel):
             return
 
         item = self._rows[row]
+        if (item.get("thumb_path") or item.get("path")) in self._edited:
+            # Eine gedrehte oder zugeschnittene Kachel sagt nichts über
+            # die Maße der DATEI. Nur die Kachelbreite folgt ihr.
+            item["_aspekt"] = pixmap.width() / pixmap.height()
+            self.masse_bekannt.emit(self.index(row, 0))
+            return
         breite, hoehe = item.get("width"), item.get("height")
         hochkant_vorschau = pixmap.height() > pixmap.width()
 
@@ -562,7 +612,9 @@ class PhotoModel(QAbstractListModel):
             return None
         return pixmap.toImage()
 
-    def _thumb_failed(self, row: int) -> None:
+    def _thumb_failed(self, ansicht: int, row: int) -> None:
+        if ansicht != self._signals.ansicht:
+            return
         item = self._rows[row] if 0 <= row < len(self._rows) else {}
         if item.get("_remote") or item.get("_person"):
             # Server-Vorschauen NICHT dauerhaft aufgeben: der Server kann

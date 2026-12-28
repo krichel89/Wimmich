@@ -50,6 +50,9 @@ from .edits import (
 from .previews import decode as decode_image
 from .export import ExportDialog, ExportWorker
 from .masse import MasseWorker
+from .verschieben import (
+    DateienWorker, OrdnerWorker, liegt_darin, neue_pfade,
+)
 from .serverbilder import (
     ServerbilderMixin, _ServerSignale, _VorschauSignale,
 )
@@ -151,6 +154,12 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.config = Config()
         self._melde("Datenbank wird geöffnet …")
         self.db = Database(DB_PATH)
+        # Kennungen früher entfernter Server gelten als verbraucht, solange
+        # ihre Bilder noch in der Datenbank stehen.
+        self.config.kennungen_merken(self.db.server_kennungen())
+        if self.config.ladehinweis:
+            QTimer.singleShot(0, lambda: QMessageBox.warning(
+                self, "Einstellungen", self.config.ladehinweis))
 
         self._melde("exiftool wird gesucht …")
         exe = find_exiftool(self.config["exiftool"])
@@ -160,7 +169,10 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.setWindowIcon(app_icon())
         self.resize(1360, 860)
         # Falls das Fenster ohne main.py erzeugt wird (Tests), trotzdem dunkel
-        if not self.styleSheet():
+        # - aber NUR dann. Ein eigenes Stylesheet am Fenster sticht das der
+        # Anwendung, und der Wechsel auf Hell blieb im Fenster ohne Wirkung.
+        app = QApplication.instance()
+        if app is None or not app.styleSheet():
             self.setStyleSheet(theme.STYLESHEET)
 
         self.loader = PreviewLoader(self)
@@ -179,13 +191,26 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         # Personenkennung -> QIcon; verhindert, dass jeder Neuaufbau des
         # Baums alle Gesichter erneut von der Platte liest.
         self._gesicht_cache: dict = {}
-        self._server_treffer: list[str] = []
+        # Treffer der Serversuche, je Serverkennung eine Liste. Eine
+        # flache Liste ginge nicht: dieselbe Kennung kann auf zwei
+        # Servern etwas anderes bedeuten.
+        self._server_treffer: dict[str, list[str]] = {}
+        self._such_offen: set[str] = set()
         self._such_anlass = ""
+        # Serverkennung -> Grund, warum die Suche dort nichts ergab
+        self._such_fehler: dict[str, str] = {}
         self._remote_wartet = ""
         self._export_thread: QThread | None = None
         self._export_worker: ExportWorker | None = None
         self._masse_thread: QThread | None = None
         self._masse_worker: MasseWorker | None = None
+        self._verschiebe_thread: QThread | None = None
+        self._verschiebe_worker: DateienWorker | OrdnerWorker | None = None
+        self._verschiebe_nachgezogen = 0
+        self._beenden_nach_umzug = False
+        # Pfade unter einem Ordner, der gerade umzieht - vor dem Umzug
+        # gemerkt, weil sie danach nicht mehr zu finden waeren.
+        self._verschiebe_pfade: list[str] = []
         self._scan_thread: QThread | None = None
         self._sync_thread: QThread | None = None
         self._sync_worker: SyncWorker | None = None
@@ -208,7 +233,10 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._sync_quiet = False
         self._sync_after_scan = False
         # Was der Baum gerade zeigt: ('folder'|'album'|'person', Schlüssel)
-        self._selection: tuple[str, str] | None = None
+        # (Art, Schlüssel, Serverkennung). Der Server MUSS mit in die
+        # Auswahl: „Album alb-7" ist ohne ihn nicht eindeutig, sobald
+        # zwei Server im Baum stehen.
+        self._selection: tuple[str, str, str] | None = None
 
         # Lupe und Bearbeitung
         self._loupe_row = -1
@@ -277,7 +305,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._apply_sync_settings()
         # Bis der Server geantwortet hat, ist die Serversuche gesperrt -
         # sie kaeme sonst ins Leere.
-        self._serversuche_freigeben(False)
+        for konto in self.config.sichtbare_server():
+            self._serversuche_freigeben(konto.kennung, False)
         self._apply_remote_client()
 
         if not self.config.libraries:
@@ -549,7 +578,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.crop_button = QPushButton("⛶")
         self.crop_button.setCheckable(True)
         self.crop_button.setFixedWidth(38)
-        self.crop_button.setToolTip("Zuschneiden (R)")
+        self.crop_button.setToolTip("Zuschneiden (C)")
         self.crop_button.toggled.connect(self._crop_button_geschaltet)
         header_layout.addWidget(self.crop_button)
 
@@ -621,6 +650,9 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         # Eigenes Etikett statt showMessage(): eine Zeitmeldung waere von
         # jeder anderen Meldung ueberschrieben worden und nach Ablauf
         # verschwunden - der Stand des Abgleichs soll aber stehen bleiben.
+        # Lange Meldungen werden von den festen Feldern rechts abgeschnitten;
+        # beim Darüberfahren steht der ganze Satz da.
+        self.statusBar().messageChanged.connect(self.statusBar().setToolTip)
         self.sync_label = QLabel("")
         self.sync_label.setVisible(False)
         self.statusBar().addPermanentWidget(self.sync_label)
@@ -637,7 +669,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         Handgriffe, die im Alltag ständig vorkommen.
         """
         scan_action = QAction("Neu einlesen", self)
-        scan_action.setShortcut(QKeySequence("F5"))
+        scan_action.setShortcut(QKeySequence("Shift+F5"))
         scan_action.triggered.connect(self._rescan)
 
         immich_action = QAction("Immich abgleichen", self)
@@ -801,7 +833,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
 
         # Keine Werkzeugleiste mehr: seit 0.3.24 steht alles im Menue,
         # und die drei verbliebenen Knoepfe haben nur Platz gekostet.
-        # Die Tastenkuerzel (F5, F6, E/G) bleiben unveraendert.
+        # Die Tastenkuerzel (Umschalt+F5, F6, E/G) bleiben unveraendert.
 
         # WICHTIG: im Vollbild wird die Menueleiste ausgeblendet - und
         # eine versteckte Menueleiste schaltet ihre Tastenkuerzel ab.
@@ -826,9 +858,15 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if not folder:
             return
         if self.config.add_library(folder):
+            # Ohne Zuordnung würde aus diesem Ordner nie etwas
+            # hochgeladen. Bei genau einem Server ist sie eindeutig.
+            konten = self.config.server_liste()
+            if len(konten) == 1:
+                self.config.ordner_zuordnen(folder, [konten[0].kennung])
             self._reload_folder_tree()
             self._apply_watch_settings()
-            self._sync_after_scan = bool(self.config["immich_auto"])
+            self._sync_after_scan = any(k.auto for k in
+                                    self.config.sichtbare_server())
             self._rescan()
 
     def _reload_folder_tree(self) -> None:
@@ -836,7 +874,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.tree.clear()
 
         self._all_item = QTreeWidgetItem(["Alle Fotos"])
-        self._all_item.setData(0, Qt.ItemDataRole.UserRole, ("all", ""))
+        self._all_item.setData(0, Qt.ItemDataRole.UserRole, ("all", "", ""))
         self._all_item.setToolTip(
             0, "Alle Ordner untereinander, wie in Picasa.\n"
                "Bilder, die nur auf dem Server liegen, stehen mit darin.")
@@ -846,7 +884,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._sammlung_item = QTreeWidgetItem(
             [f"Vorläufige Sammlung ({anzahl})" if anzahl
              else "Vorläufige Sammlung"])
-        self._sammlung_item.setData(0, Qt.ItemDataRole.UserRole, ("sammlung", ""))
+        self._sammlung_item.setData(0, Qt.ItemDataRole.UserRole,
+                                    ("sammlung", "", ""))
         self._sammlung_item.setToolTip(
             0, "Von Hand zusammengetragene Bilder — zum Sichten und\n"
                "Aussortieren. Kein Album: nichts davon geht auf den Server.")
@@ -857,7 +896,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.tree.addTopLevelItem(self._folders_root)
         for root in self.config.libraries:
             item = QTreeWidgetItem([Path(root).name or root])
-            item.setData(0, Qt.ItemDataRole.UserRole, ("folder", root))
+            item.setData(0, Qt.ItemDataRole.UserRole, ("folder", root, ""))
             item.setToolTip(0, root)
             self._folders_root.addChild(item)
             self._add_children(item, root)
@@ -866,27 +905,64 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         # finden. Aufklappen geht mit einem Klick.
         self._folders_root.setExpanded(False)
 
-        self._albums_root = QTreeWidgetItem(["Alben"])
-        self._albums_root.setData(0, Qt.ItemDataRole.UserRole, None)
-        self.tree.addTopLevelItem(self._albums_root)
+        # Je Server ein eigener Zweig (Entscheidung vom 18.08.2026).
+        # Bei GENAU EINEM Server bleibt es beim flachen Aufbau von
+        # früher - eine Ebene „Zuhause" über allem wäre dann nur ein
+        # zusätzlicher Klick ohne Aussage.
+        self._albums_roots: dict[str, QTreeWidgetItem] = {}
+        self._explore_roots: dict[str, QTreeWidgetItem] = {}
+        self._places_roots: dict[str, QTreeWidgetItem] = {}
+        self._people_roots: dict[str, QTreeWidgetItem] = {}
+        self._server_roots: dict[str, QTreeWidgetItem] = {}
 
-        # „Erkunden" fasst zusammen, was der SERVER weiss: Orte und
-        # Personen. Beides kommt aus Immich, beides braucht Netz -
-        # deshalb steht es beieinander und nicht bei den lokalen Ordnern.
-        self._explore_root = QTreeWidgetItem(["Erkunden"])
-        self._explore_root.setData(0, Qt.ItemDataRole.UserRole, None)
-        self._explore_root.setToolTip(
-            0, "Orte und Personen kommen von Immich — dafür muss der "
-               "Server erreichbar sein.")
-        self.tree.addTopLevelItem(self._explore_root)
+        konten = self.config.sichtbare_server()
+        einzeln = len(konten) <= 1
+        for konto in konten:
+            if einzeln:
+                eltern = None
+            else:
+                eltern = QTreeWidgetItem([konto.anzeige])
+                eltern.setData(0, Qt.ItemDataRole.UserRole, None)
+                eltern.setToolTip(0, konto.url)
+                self.tree.addTopLevelItem(eltern)
+                self._server_roots[konto.kennung] = eltern
 
-        self._places_root = QTreeWidgetItem(["Orte"])
-        self._places_root.setData(0, Qt.ItemDataRole.UserRole, None)
-        self._explore_root.addChild(self._places_root)
+            alben = QTreeWidgetItem(["Alben"])
+            alben.setData(0, Qt.ItemDataRole.UserRole, None)
+            # „Erkunden" fasst zusammen, was der SERVER weiss: Orte und
+            # Personen. Beides kommt aus Immich, beides braucht Netz -
+            # deshalb steht es beieinander und nicht bei den lokalen
+            # Ordnern.
+            erkunden = QTreeWidgetItem(["Erkunden"])
+            erkunden.setData(0, Qt.ItemDataRole.UserRole, None)
+            erkunden.setToolTip(
+                0, "Orte und Personen kommen von Immich — dafür muss der "
+                   "Server erreichbar sein.")
+            if eltern is None:
+                self.tree.addTopLevelItem(alben)
+                self.tree.addTopLevelItem(erkunden)
+            else:
+                eltern.addChild(alben)
+                eltern.addChild(erkunden)
+                eltern.setExpanded(True)
 
-        self._people_root = QTreeWidgetItem(["Personen"])
-        self._people_root.setData(0, Qt.ItemDataRole.UserRole, None)
-        self._explore_root.addChild(self._people_root)
+            orte = QTreeWidgetItem(["Orte"])
+            orte.setData(0, Qt.ItemDataRole.UserRole, None)
+            erkunden.addChild(orte)
+            personen = QTreeWidgetItem(["Personen"])
+            personen.setData(0, Qt.ItemDataRole.UserRole, None)
+            erkunden.addChild(personen)
+
+            self._albums_roots[konto.kennung] = alben
+            self._explore_roots[konto.kennung] = erkunden
+            self._places_roots[konto.kennung] = orte
+            self._people_roots[konto.kennung] = personen
+
+        if not konten:
+            hinweis = QTreeWidgetItem(["— kein Immich-Server eingerichtet —"])
+            hinweis.setData(0, Qt.ItemDataRole.UserRole, None)
+            hinweis.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.tree.addTopLevelItem(hinweis)
 
         self._reload_immich_tree()
 
@@ -895,17 +971,23 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         # Vor dem Abraeumen merken: takeChildren() loescht den gerade
         # gewaehlten Eintrag, danach ist er nicht mehr zu finden.
         gewaehlt = self._selection
-        for root, rows, kind in (
-            (self._albums_root, self.db.albums(), "album"),
-            (self._people_root, self.db.people(), "person"),
-        ):
+        zweige = []
+        anzahlen = {k: self.db.album_counts(k) for k in self._albums_roots}
+        for kennung, wurzel in self._albums_roots.items():
+            zweige.append((wurzel, self.db.albums(server=kennung), "album",
+                           kennung))
+        for kennung, wurzel in self._people_roots.items():
+            zweige.append((wurzel, self.db.people(server=kennung), "person",
+                           kennung))
+        for root, rows, kind, quelle in zweige:
             root.takeChildren()
             for row in rows:
                 name = row["name"] or "(ohne Namen)"
-                label = (f"{name}  ({self.db.album_count(row['id'])})"
+                label = (f"{name}  ({anzahlen[quelle].get(row['id'], 0)})"
                          if kind == "album" else name)
                 item = QTreeWidgetItem([label])
-                item.setData(0, Qt.ItemDataRole.UserRole, (kind, row["id"]))
+                item.setData(0, Qt.ItemDataRole.UserRole,
+                             (kind, row["id"], quelle))
                 if kind == "album" and not row["immich_id"]:
                     # Noch nicht auf dem Server - beim Abgleich geht es hin
                     item.setToolTip(0, "Nur in Wimmich; wird beim nächsten "
@@ -917,17 +999,18 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                 # fuenfzig Zeilen „(ohne Namen)" und waeren ohne Bild
                 # nicht auseinanderzuhalten. Ein Eintrag fuehrt ins
                 # RASTER, dort haben sie ihr Gesicht dabei.
-                ohne = [r for r in self.db.people(include_unnamed=True)
+                ohne = [r for r in self.db.people(
+                            include_unnamed=True, server=quelle)
                         if not (r["name"] or "").strip()]
                 if ohne:
                     eintrag = QTreeWidgetItem([f"Ohne Namen ({len(ohne)})"])
                     eintrag.setData(0, Qt.ItemDataRole.UserRole,
-                                    ("unbenannt", ""))
+                                    ("unbenannt", "", quelle))
                     eintrag.setToolTip(
                         0, "Erkannte Gesichter ohne Namen — im Raster zum "
                            "Benennen (Rechtsklick auf die Kachel)")
                     root.addChild(eintrag)
-                self._gesichter_holen()
+                self._gesichter_holen(quelle)
             if not rows:
                 hint = QTreeWidgetItem(
                     ["— noch keins (Rechtsklick: Neues Album) —"]
@@ -949,9 +1032,10 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         """
         if not gewaehlt or gewaehlt[0] not in ("album", "person", "ort"):
             return
-        wurzel = {"album": self._albums_root,
-                  "person": self._people_root,
-                  "ort": self._places_root}.get(gewaehlt[0])
+        quelle = gewaehlt[2] if len(gewaehlt) > 2 else self._serverkennung()
+        wurzel = {"album": self._albums_roots,
+                  "person": self._people_roots,
+                  "ort": self._places_roots}[gewaehlt[0]].get(quelle)
         if wurzel is None:
             return
         for i in range(wurzel.childCount()):
@@ -979,7 +1063,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             ausgeschlossen = self.config.is_excluded(str(entry))
             label = f"{entry.name}  (ausgeschlossen)" if ausgeschlossen else entry.name
             child = QTreeWidgetItem([label])
-            child.setData(0, Qt.ItemDataRole.UserRole, ("folder", str(entry)))
+            child.setData(0, Qt.ItemDataRole.UserRole,
+                          ("folder", str(entry), ""))
             child.setToolTip(0, str(entry))
             if ausgeschlossen:
                 child.setForeground(0, QColor(theme.TEXT_MUTED))
@@ -1039,8 +1124,18 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         item = self.tree.itemAt(position)
         data = item.data(0, Qt.ItemDataRole.UserRole) if item else None
 
-        if item is self._albums_root or (data and data[0] == "album"):
-            menu.addAction("Neues Album …", self._album_neu)
+        alben_wurzel = item in self._albums_roots.values() if item else False
+        if alben_wurzel or (data and data[0] == "album"):
+            # Neues Album gehört zu genau einem Server: entweder dem
+            # angeklickten Zweig oder dem des angeklickten Albums.
+            quelle = ""
+            for kennung, wurzel in self._albums_roots.items():
+                if wurzel is item:
+                    quelle = kennung
+            if data and data[0] == "album":
+                quelle = data[2] if len(data) > 2 else self._serverkennung()
+            menu.addAction("Neues Album …",
+                           lambda _c=False, q=quelle: self._album_neu(server=q))
             if data and data[0] == "album":
                 album_id = data[1]
                 menu.addSeparator()
@@ -1051,7 +1146,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                 menu.addSeparator()
                 # Teilen geht nur über den Server - ohne Verbindung
                 # ausgegraut mit Grund, wie überall im Erkunden-Zweig.
-                hat_server = self.model._immich_client is not None
+                hat_server = self.model.client_fuer(quelle) is not None
                 link = menu.addAction(
                     "Öffentlichen Link erstellen …",
                     lambda: self._album_link(album_id))
@@ -1068,7 +1163,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             person_id = data[1]
             # Ohne Verbindung ausgrauen statt weglassen: die Aenderung
             # geht IMMER zuerst an den Server (Regel aus 0.3.40).
-            hat_server = self.model._immich_client is not None
+            hat_server = self.model.client_fuer(
+                self.db.person_server(person_id)) is not None
             umbenennen = menu.addAction(
                 "Umbenennen …", lambda: self._person_umbenennen(person_id))
             zusammen = menu.addAction(
@@ -1093,6 +1189,17 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if data and data[0] == "folder":
             folder = data[1]
             menu.addSeparator()
+            menu.addAction("Neuen Unterordner anlegen …",
+                           lambda: self._ordner_neu(folder))
+            verschieben = menu.addAction(
+                "Ordner verschieben …",
+                lambda: self._ordner_verschieben(folder))
+            # Während ein Umzug läuft, ist der nächste gesperrt: zwei
+            # Läufe über denselben Baum kämen sich in die Quere.
+            verschieben.setEnabled(self._verschiebe_thread is None)
+            if self._verschiebe_thread is not None:
+                verschieben.setToolTip("Es läuft schon ein Umzug")
+            menu.addSeparator()
             if self.config.is_excluded(folder):
                 menu.addAction("Wieder aufnehmen",
                                lambda: self._include_folder(folder))
@@ -1104,12 +1211,21 @@ class MainWindow(ServerbilderMixin, QMainWindow):
     # -- Eigene Alben --------------------------------------------------
 
     def _album_neu(self, pfade: list[str] | None = None,
-                   immich_ids: list[str] | None = None) -> str:
-        """Album anlegen; wahlweise gleich mit den ausgewählten Bildern."""
+                   immich_ids: list[str] | None = None,
+                   server: str = "") -> str:
+        """Album anlegen; wahlweise gleich mit den ausgewählten Bildern.
+
+        Ein Album gehört zu genau einem Server. Ist keiner vorgegeben
+        (Rechtsklick auf Kacheln statt auf einen Serverzweig) und gibt
+        es mehrere, wird gefragt - raten wäre hier die falsche Antwort.
+        """
+        ziel = server or self._album_ziel_erfragen()
+        if not ziel:
+            return ""
         name, ok = QInputDialog.getText(self, "Neues Album", "Name des Albums:")
         if not ok or not name.strip():
             return ""
-        album_id = self.db.create_album_local(name.strip())
+        album_id = self.db.create_album_local(name.strip(), ziel)
         if pfade or immich_ids:
             self.db.album_add(album_id, pfade or [], immich_ids or [])
         self._reload_immich_tree()
@@ -1117,6 +1233,23 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             f"Album \u201e{name.strip()}\u201c angelegt \u2013 geht beim "
             "n\u00e4chsten Immich-Abgleich auf den Server", 8000)
         return album_id
+
+    def _album_ziel_erfragen(self) -> str:
+        """Auf welchem Server soll das neue Album entstehen?"""
+        konten = self.config.sichtbare_server()
+        if not konten:
+            QMessageBox.information(
+                self, "Neues Album",
+                "Dafür muss mindestens ein Immich-Server eingerichtet sein.")
+            return ""
+        if len(konten) == 1:
+            return konten[0].kennung
+        namen = [k.anzeige for k in konten]
+        wahl, ok = QInputDialog.getItem(self, "Neues Album",
+                                        "Auf welchem Server?", namen, 0, False)
+        if not ok:
+            return ""
+        return konten[namen.index(wahl)].kennung
 
     def _album_umbenennen(self, album_id: str) -> None:
         album = self.db.album(album_id)
@@ -1149,7 +1282,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             if antwort == QMessageBox.StandardButton.Cancel:
                 return
             if antwort == QMessageBox.StandardButton.Yes:
-                client = self._immich_verbunden()
+                client = self._immich_verbunden(
+                    self.db.album_server(album_id))
                 if client is None:
                     return
                 try:
@@ -1171,7 +1305,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                 return
 
         self.db.delete_album(album_id)
-        if self._selection and self._selection == ("album", album_id):
+        if (self._selection and self._selection[0] == "album"
+                and self._selection[1] == album_id):
             self.tree.setCurrentItem(self._all_item)
         self._reload_immich_tree()
         self._refresh_view()
@@ -1246,15 +1381,10 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         pfade, kennungen = self._auswahl_schluessel(rows)
         sammlung = list(self.config["sammlung"])
         remote = list(self.config["sammlung_remote"])
-        neu = 0
-        for pfad in pfade:
-            if pfad not in sammlung:
-                sammlung.append(pfad)
-                neu += 1
-        for kennung in kennungen:
-            if kennung not in remote:
-                remote.append(kennung)
-                neu += 1
+        vorher = len(sammlung) + len(remote)
+        sammlung = list(dict.fromkeys(sammlung + pfade))
+        remote = list(dict.fromkeys(remote + kennungen))
+        neu = len(sammlung) + len(remote) - vorher
         self.config["sammlung"] = sammlung
         self.config["sammlung_remote"] = remote
         self._sammlung_beschriften()
@@ -1268,10 +1398,11 @@ class MainWindow(ServerbilderMixin, QMainWindow):
 
     def _sammlung_entfernen(self, rows: list[int]) -> None:
         pfade, kennungen = self._auswahl_schluessel(rows)
+        weg, weg_server = set(pfade), set(kennungen)
         self.config["sammlung"] = [p for p in self.config["sammlung"]
-                                   if p not in pfade]
+                                   if p not in weg]
         self.config["sammlung_remote"] = [
-            k for k in self.config["sammlung_remote"] if k not in kennungen]
+            k for k in self.config["sammlung_remote"] if k not in weg_server]
         self._sammlung_beschriften()
         self.statusBar().showMessage(
             f"{len(pfade) + len(kennungen)} Aufnahme(n) aus der Sammlung "
@@ -1295,18 +1426,36 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self._refresh_view()
 
     def _album_menu(self, menu: QMenu, rows: list[int]) -> None:
-        """Untermenü „Zu Album hinzufügen" und ggf. „Aus Album entfernen"."""
+        """Untermenü „Zu Album hinzufügen" und ggf. „Aus Album entfernen".
+
+        Ein Serverbild passt nur in ein Album SEINES Servers. Die übrigen
+        Alben stehen ausgegraut da, mit Grund.
+        """
         alben = self.db.albums()
+        herkunft = set(self._nach_server(
+            [self.model.row_data(r) or {} for r in rows]))
+        ziel = next(iter(herkunft)) if len(herkunft) == 1 else ""
         unter = menu.addMenu("Zu Album hinzufügen")
-        unter.addAction("Neues Album …",
-                        lambda: self._album_neu(*self._auswahl_schluessel(rows)))
+        unter.setToolTipsVisible(True)
+        neu = unter.addAction(
+            "Neues Album …",
+            lambda: self._album_neu(*self._auswahl_schluessel(rows),
+                                    server=ziel))
+        if len(herkunft) > 1:
+            neu.setEnabled(False)
+            neu.setToolTip("Die Auswahl enthält Bilder von mehreren Servern")
         if alben:
             unter.addSeparator()
         for album in alben:
             album_id = album["id"]
-            unter.addAction(album["name"],
-                            lambda _c=False, a=album_id:
-                            self._album_zuordnen(rows, a))
+            name = self._servername(album["server"])
+            eintrag = unter.addAction(
+                f"{album['name']}  ({name})" if name else album["name"],
+                lambda _c=False, a=album_id: self._album_zuordnen(rows, a))
+            if herkunft - {album["server"]}:
+                eintrag.setEnabled(False)
+                eintrag.setToolTip("Die Auswahl enthält Bilder, die auf einem "
+                                   "anderen Server liegen")
         if self._selection and self._selection[0] == "album":
             aktuell = self._selection[1]
             menu.addAction(f"Aus diesem Album entfernen ({len(rows)})",
@@ -1330,7 +1479,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             return
         self.config.exclude(folder)
         entfernt = self.db.delete_under(folder)
-        if self._selection and self._selection[1].startswith(folder):
+        if (self._selection and self._selection[0] == "folder"
+                and liegt_darin(Path(folder), Path(self._selection[1]))):
             self._selection = None
         self._reload_folder_tree()
         self._apply_watch_settings()
@@ -1344,7 +1494,342 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._reload_folder_tree()
         self._apply_watch_settings()
         self.statusBar().showMessage(
-            f"Wieder aufgenommen: {Path(folder).name} — F5 liest ihn ein", 6000)
+            f"Wieder aufgenommen: {Path(folder).name} — Umschalt+F5 liest ihn ein", 6000)
+
+    # -- Ordner anlegen und verschieben --------------------------------
+
+    def _umzug_gesperrt(self) -> bool:
+        """Läuft etwas, das mit denselben Dateien arbeitet?
+
+        Der Scanner hielte verschobene Dateien für verschwunden und
+        löschte ihre Zeilen, der Abgleich trüge Kennungen unter dem alten
+        Pfad ein. Umgekehrt starten beide nicht, solange ein Umzug läuft.
+        """
+        for faden, text in (
+                (self._verschiebe_thread, "Es läuft schon ein Umzug."),
+                (self._scan_thread, "Erst ist das Einlesen fertig, dann "
+                                    "wird verschoben."),
+                (self._sync_thread, "Erst ist der Abgleich fertig, dann "
+                                    "wird verschoben."),
+                (self._export_thread, "Erst ist der Export fertig, dann "
+                                      "wird verschoben."),
+                (self._masse_thread, "Erst ist das Nachmessen fertig, dann "
+                                     "wird verschoben.")):
+            if faden is not None:
+                self.statusBar().showMessage(text, 5000)
+                return True
+        # Noch nicht gesicherte Reglerschritte unter dem ALTEN Pfad
+        # ablegen, damit der Umzug sie mitnimmt.
+        if self._save_delay.isActive():
+            self._save_delay.stop()
+            self._save_edits()
+        return False
+
+    def _umzug_beendet(self) -> None:
+        """Wollte Harald währenddessen schließen, geht das Fenster jetzt zu."""
+        if self._beenden_nach_umzug:
+            QTimer.singleShot(0, self.close)
+
+    def _ordner_neu(self, eltern: str) -> None:
+        """Einen Unterordner anlegen - der erste Schreibzugriff auf die Platte.
+
+        Bewusst schmal gehalten: nur ein Name, keine Vorlagen, keine
+        Datumsordner. Was hier entsteht, ist ein leerer Ordner im Baum.
+        """
+        name, ok = QInputDialog.getText(
+            self, "Neuer Unterordner", f"Name des Ordners in {eltern}:")
+        name = (name or "").strip().strip(". ")
+        if not ok or not name:
+            return
+        # Kein Ausbrechen über den Namen: „..\\..\\Windows" wäre sonst
+        # ein gültiger Wunsch. Erlaubt ist ein einzelner Ordnername.
+        if os.sep in name or "/" in name or name in (".", ".."):
+            QMessageBox.warning(
+                self, "Ungültiger Name",
+                "Bitte nur einen Ordnernamen angeben, keinen Pfad.")
+            return
+        ziel = Path(eltern) / name
+        if ziel.exists():
+            QMessageBox.warning(self, "Gibt es schon",
+                                f"„{name}“ gibt es in diesem Ordner bereits.")
+            return
+        try:
+            ziel.mkdir(parents=False)
+        except OSError as exc:
+            QMessageBox.warning(
+                self, "Ordner nicht angelegt",
+                f"{ziel}\n\n{exc.strerror or exc}")
+            return
+        self._reload_folder_tree()
+        self._apply_watch_settings()
+        self.statusBar().showMessage(f"Ordner angelegt: {ziel}", 6000)
+
+    def _ordner_verschieben(self, ordner: str) -> None:
+        """Einen Ordner samt Inhalt an eine andere Stelle bringen."""
+        if self._umzug_gesperrt():
+            return
+        quelle = Path(ordner)
+        eltern = QFileDialog.getExistingDirectory(
+            self, f"Wohin soll „{quelle.name}“?", str(quelle.parent))
+        if not eltern:
+            return
+        ziel = Path(eltern) / quelle.name
+        if ziel == quelle:
+            self.statusBar().showMessage("Der Ordner liegt schon dort.", 4000)
+            return
+        if liegt_darin(quelle, Path(eltern)):
+            QMessageBox.warning(
+                self, "Geht nicht",
+                "Ein Ordner kann nicht in sich selbst wandern.")
+            return
+        if ziel.exists():
+            QMessageBox.warning(
+                self, "Gibt es schon",
+                f"{ziel}\n\nDort gibt es diesen Ordner bereits. Wimmich "
+                "überschreibt nichts.")
+            return
+
+        pfade = self.db.pfade_unter(str(quelle))
+        text = (f"{quelle}\n→ {ziel}\n\n{len(pfade)} Aufnahme(n) im Index "
+                "wandern mit; Bewertungen, Bearbeitungen und die "
+                "Immich-Zuordnung bleiben erhalten.")
+        if not self._in_bibliothek(ziel) and str(quelle) not in self.config.libraries:
+            text += ("\n\nACHTUNG: Das Ziel liegt außerhalb der "
+                     "Bibliotheksordner. Die Bilder verschwinden dann aus "
+                     "Wimmich — die Dateien selbst bleiben natürlich liegen.")
+        if QMessageBox.question(self, "Ordner verschieben", text) != \
+                QMessageBox.StandardButton.Yes:
+            return
+
+        self._verschiebe_pfade = pfade
+        self.sync_progress_bar.setRange(0, 0)     # unbestimmt: ein Aufruf
+        self.sync_progress_bar.setVisible(True)
+        self.sync_label.setText(f"„{quelle.name}“ wird verschoben …")
+        self.sync_label.setVisible(True)
+
+        self._verschiebe_thread = QThread(self)
+        self._verschiebe_worker = OrdnerWorker(str(quelle), str(ziel))
+        self._verschiebe_worker.moveToThread(self._verschiebe_thread)
+        self._verschiebe_thread.started.connect(self._verschiebe_worker.run)
+        self._verschiebe_worker.fertig.connect(self._ordner_umzug_fertig)
+        self._verschiebe_thread.start()
+
+    def _ordner_umzug_fertig(self, alt: str, neu: str, grund: str) -> None:
+        """Der Ordner ist drüben - jetzt ziehen Index und Konfiguration nach."""
+        hinweis = getattr(self._verschiebe_worker, "hinweis", "")
+        self._verschiebe_aufraeumen()
+        if grund:
+            self.sync_label.setText("Umzug fehlgeschlagen")
+            QMessageBox.warning(self, "Ordner nicht verschoben",
+                                f"{alt}\n→ {neu}\n\n{grund}")
+            self._umzug_beendet()
+            return
+        paare = neue_pfade(alt, neu, self._verschiebe_pfade)
+        self._verschiebe_pfade = []
+        nachgezogen = 0
+        for alt_pfad, neu_pfad in paare:
+            if self._pfad_nachziehen(alt_pfad, neu_pfad):
+                nachgezogen += 1
+        self.db.commit()
+        # Reihenfolge: erst der Index, dann die Konfiguration. Andersherum
+        # zeigte die Bibliotheksliste schon auf den neuen Ort, während der
+        # Index noch den alten kennt - und ein Abgleich dazwischen liefe
+        # ins Leere.
+        self.config.pfade_nachziehen(alt, neu)
+        if self._selection and self._selection[0] == "folder" \
+                and (self._selection[1] == alt
+                     or self._selection[1].startswith(alt.rstrip("/\\") + os.sep)):
+            self._selection = ("folder", self._selection[1].replace(alt, neu, 1),
+                               "")
+        self._reload_folder_tree()
+        self._apply_watch_settings()
+        self._refresh_view()
+        self.sync_label.setText(
+            f"Verschoben: {Path(alt).name} → {Path(neu).parent} "
+            f"({nachgezogen} Aufnahme(n) nachgezogen)")
+        if hinweis:
+            QMessageBox.warning(self, "Ordner verschoben", hinweis)
+        self._umzug_beendet()
+
+    # -- Bilder verschieben --------------------------------------------
+
+    def _in_bibliothek(self, pfad) -> bool:
+        return any(liegt_darin(Path(root), Path(pfad))
+                   for root in self.config.libraries)
+
+    def _bilder_verschieben(self) -> None:
+        """Die ausgewählten Aufnahmen in einen anderen Ordner bringen.
+
+        Ein Stapel wandert immer GANZ: nur das JPEG zu verschieben und
+        die RAW-Datei liegen zu lassen, zerrisse die Aufnahme in zwei.
+        Reine Serverbilder haben keine Datei und fallen heraus.
+        """
+        if self._umzug_gesperrt():
+            return
+        rows = sorted({idx.row() for idx in self.grid.selectedIndexes()})
+        if not rows and self.in_loupe and self._loupe_path:
+            rows = [self._loupe_row]
+
+        aufnahmen: list[list[str]] = []     # je Aufnahme alle Dateien
+        ohne_datei = 0
+        for row in rows:
+            item = self.model.row_data(row) or {}
+            if item.get("_remote") or item.get("_person") or not item.get("path"):
+                ohne_datei += 1
+                continue
+            aufnahmen.append([str(t["path"]) for t in self._rating_targets(item)
+                              if t.get("path")])
+        pfade = list(dict.fromkeys(p for teile in aufnahmen for p in teile))
+        if not pfade:
+            QMessageBox.information(
+                self, "Nichts zu verschieben",
+                "Es ist keine Aufnahme mit lokaler Datei ausgewählt."
+                + (" Reine Serverbilder müssen erst geholt werden."
+                   if ohne_datei else ""))
+            return
+
+        start = self.config["verschieben_dir"] or str(Path(pfade[0]).parent)
+        ziel = QFileDialog.getExistingDirectory(
+            self, f"{len(pfade)} Aufnahme(n) wohin verschieben?", start)
+        if not ziel:
+            return
+        zielordner = Path(ziel)
+        # Ist auch nur EIN Name am Ziel belegt, bleibt die ganze Aufnahme
+        # liegen - sonst läge das JPEG drüben und die RAW-Datei hier.
+        auftraege: list[tuple[str, str]] = []
+        belegt: list[str] = []
+        vergeben: set[str] = set()
+        geplant: set[str] = set()
+        schon_dort = 0
+        for teile in aufnahmen:
+            offen = [p for p in teile if p not in geplant]
+            geplant.update(offen)
+            neu = [(p, zielordner / Path(p).name) for p in offen
+                   if Path(p).parent != zielordner]
+            schon_dort += len(offen) - len(neu)
+            namen = {os.path.normcase(str(z)) for _, z in neu}
+            if namen & vergeben or any(z.exists() for _, z in neu):
+                belegt += [Path(p).name for p, _ in neu]
+                continue
+            vergeben |= namen
+            auftraege += [(p, str(z)) for p, z in neu]
+        if belegt and not auftraege:
+            QMessageBox.warning(
+                self, "Gibt es schon",
+                f"In {zielordner} gibt es schon Dateien mit diesen Namen:\n\n"
+                + "\n".join(belegt[:12]) + ("\n…" if len(belegt) > 12 else "")
+                + "\n\nWimmich überschreibt nichts, verschoben wurde nichts.")
+            return
+        if not auftraege:
+            self.statusBar().showMessage(
+                "Alle ausgewählten Aufnahmen liegen schon dort.", 5000)
+            return
+
+        text = (f"{len(auftraege)} Aufnahme(n) nach\n{zielordner}\n\n"
+                "Bewertungen, Bearbeitungen und die Immich-Zuordnung wandern "
+                "mit; XMP-Sidecars von RAW-Dateien ebenfalls.")
+        if schon_dort:
+            text += f"\n\n{schon_dort} liegt/liegen schon dort."
+        if belegt:
+            text += (f"\n\n{len(belegt)} bleiben liegen, weil es am Ziel schon "
+                     "Dateien mit demselben Namen gibt: "
+                     + ", ".join(belegt[:5]) + (" …" if len(belegt) > 5 else ""))
+        if not self._in_bibliothek(zielordner):
+            text += ("\n\nACHTUNG: Der Zielordner gehört zu keiner "
+                     "Bibliothek. Die Bilder verschwinden dann aus Wimmich — "
+                     "die Dateien bleiben liegen.")
+        if QMessageBox.question(self, "Aufnahmen verschieben", text) != \
+                QMessageBox.StandardButton.Yes:
+            return
+
+        self.config["verschieben_dir"] = str(zielordner)
+        self._verschiebe_nachgezogen = 0
+        self.sync_progress_bar.setRange(0, len(auftraege))
+        self.sync_progress_bar.setValue(0)
+        self.sync_progress_bar.setVisible(True)
+        self.sync_label.setText("Aufnahmen werden verschoben …")
+        self.sync_label.setVisible(True)
+
+        self._verschiebe_thread = QThread(self)
+        self._verschiebe_worker = DateienWorker(auftraege)
+        self._verschiebe_worker.moveToThread(self._verschiebe_thread)
+        self._verschiebe_thread.started.connect(self._verschiebe_worker.run)
+        self._verschiebe_worker.fortschritt.connect(self._verschiebe_fortschritt)
+        self._verschiebe_worker.umgezogen.connect(self._verschiebe_nachziehen)
+        self._verschiebe_worker.fertig.connect(self._verschiebe_fertig)
+        self._verschiebe_thread.start()
+
+    def _verschiebe_fortschritt(self, fertig: int, gesamt: int) -> None:
+        self.sync_progress_bar.setValue(fertig)
+        self.sync_label.setText(f"Verschoben: {fertig}/{gesamt}")
+
+    def _verschiebe_nachziehen(self, paare: list) -> None:
+        """Ein Häppchen fertig verschobener Dateien im Index nachziehen.
+
+        Läuft im FENSTERFADEN - die Datenbankverbindung gehört ihm. Der
+        Umzugsfaden meldet nur, was er geschafft hat.
+        """
+        for alt, neu in paare:
+            if self._pfad_nachziehen(alt, neu):
+                self._verschiebe_nachgezogen += 1
+        self.db.commit()
+        self.config.sammlung_nachziehen(paare)
+
+    def _pfad_nachziehen(self, alt: str, neu: str) -> bool:
+        """Index und Vorschau-Cache auf den neuen Pfad umschreiben."""
+        if self._loupe_path == alt:
+            self._loupe_path = neu     # sonst landen Regler am alten Pfad
+        masse = self.db.pfad_umziehen(alt, neu, commit=False)
+        if masse is None:
+            return False
+        mtime, groesse = masse
+        # Die Vorschau hängt am Pfad. Ohne diesen Schritt müsste jede
+        # verschobene Aufnahme neu gerechnet werden - bei einem ganzen
+        # Ordner sind das Minuten für ein Bild, das sich nicht geändert
+        # hat. Umbenennen kostet dagegen nichts.
+        kante = int(self.config["thumb_size"])
+        for schritte in (None, self.db.load_edits(neu)):
+            alt_datei = thumbs.cache_path(
+                thumbs.cache_key(alt, mtime, groesse, kante, schritte))
+            if not alt_datei.exists():
+                continue
+            neu_datei = thumbs.cache_path(
+                thumbs.cache_key(neu, mtime, groesse, kante, schritte))
+            try:
+                neu_datei.parent.mkdir(parents=True, exist_ok=True)
+                alt_datei.replace(neu_datei)
+            except OSError:
+                pass        # ohne Vorschau wird sie eben neu gerechnet
+        return True
+
+    def _verschiebe_fertig(self, anzahl: int, fehler: list) -> None:
+        self._verschiebe_aufraeumen()
+        teile = [f"{anzahl} Aufnahme(n) verschoben"]
+        if self._verschiebe_nachgezogen != anzahl:
+            teile.append(f"{self._verschiebe_nachgezogen} im Index nachgezogen")
+        if fehler:
+            teile.append(f"{len(fehler)} Fehler")
+        self.sync_label.setText(", ".join(teile))
+        self.sync_label.setVisible(True)
+        self._reload_folder_tree()
+        self._refresh_view()
+        if fehler:
+            QMessageBox.warning(
+                self, "Verschieben mit Fehlern",
+                "Diese Aufnahmen blieben liegen:\n\n"
+                + "\n".join(fehler[:12])
+                + (f"\n… und {len(fehler) - 12} weitere"
+                   if len(fehler) > 12 else ""))
+        self._umzug_beendet()
+
+    def _verschiebe_aufraeumen(self) -> None:
+        if self._verschiebe_thread is not None:
+            self._verschiebe_thread.quit()
+            self._verschiebe_thread.wait(5000)
+        self._verschiebe_thread = None
+        self._verschiebe_worker = None
+        self.sync_progress_bar.setRange(0, 100)
+        self.sync_progress_bar.setVisible(False)
 
     def _folder_selected(self) -> None:
         items = self.tree.selectedItems()
@@ -1357,7 +1842,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.search_box.clear()
         if data[0] == "ort":
             self.server_suche.clear()
-            self._serversuche_ausloesen("ort", data[1])
+            self._serversuche_ausloesen(
+                "ort", data[1], data[2] if len(data) > 2 else "")
             return          # die Ansicht kommt, wenn der Server antwortet
         # Unterordner ergibt nur bei Ordnern Sinn
         self.recursive_button.setEnabled(data[0] == "folder")
@@ -1417,8 +1903,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             return
         kind = self._selection[0]
         if kind == "remote":
-            jahre = self.db.remote_jahre()
-            monate = self.db.remote_monate()
+            jahre = self.db.remote_jahre(self._sichtbare_kennungen())
+            monate = self.db.remote_monate(self._sichtbare_kennungen())
         elif kind == "all":
             filter_args = dict(
                 min_rating=self._current_min_rating(),
@@ -1533,25 +2019,35 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         elif self._selection is None:
             rows = []
         else:
-            kind, key = self._selection
+            kind, key, quelle = self._selection
             if kind in ("ort", "suche"):
                 # Der SERVER hat geantwortet, hier werden die Kennungen
                 # nur noch mit dem Lokalen zusammengefuehrt: lokale
                 # Zeilen zuerst (die haben Bewertung und Bearbeitung),
                 # reine Serverbilder hinterher.
-                treffer = list(self._server_treffer)
-                rows = list(self.db.photos_by_immich_ids(
-                    treffer, order=self.sort_box.currentData(),
-                    **richtung, **common))
-                bekannt = {r["immich_id"] for r in rows if r["immich_id"]}
-                rows += [_remote_zeile(r) for r in self.db.remote_by_ids(
-                    [k for k in treffer if k not in bekannt])]
+                rows = []
+                nachschlag = []
+                for kennung, treffer in self._server_treffer.items():
+                    if quelle and kennung != quelle:
+                        continue   # ein Ort gehört zu genau einem Server
+                    lokal = list(self.db.photos_by_immich_ids(
+                        treffer, kennung,
+                        order=self.sort_box.currentData(),
+                        **richtung, **common))
+                    rows += lokal
+                    bekannt = set(self.db.kennungen_fuer_zeilen(lokal, kennung))
+                    nachschlag += [
+                        _remote_zeile(r, self._servername(kennung))
+                        for r in self.db.remote_by_ids(
+                            [k for k in treffer if k not in bekannt], kennung)]
+                rows += nachschlag
             elif kind == "sammlung":
                 rows = list(self.db.photos_by_paths(
                     list(self.config["sammlung"]),
                     order=self.sort_box.currentData(), **richtung, **common))
-                rows += [_remote_zeile(r) for r in
-                         self.db.remote_by_ids(list(self.config["sammlung_remote"]))]
+                rows += [_remote_zeile(r, self._servername(r["server"]))
+                         for r in self.db.remote_by_ids(
+                             list(self.config["sammlung_remote"]))]
             elif kind == "all":
                 rows = []          # wird weiter unten als Cursor geholt
             elif kind == "folder":
@@ -1560,27 +2056,30 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                     order=self.sort_box.currentData(), **richtung, **common,
                 )
             elif kind == "unbenannt":
-                rows = [_person_zeile(r) for r in
-                        self.db.people(include_unnamed=True)
+                rows = [_person_zeile(r, quelle) for r in
+                        self.db.people(include_unnamed=True, server=quelle)
                         if not (r["name"] or "").strip()]
             elif kind == "album":
                 # Eigene Zuordnung UND Serverspiegel - ein selbst
                 # angelegtes Album zeigt seine Bilder sofort, auch wenn
                 # noch nichts hochgeladen ist.
                 rows = self.db.photos_in_album(
-                    key, order=self.sort_box.currentData(),
+                    key, quelle,
+                    order=self.sort_box.currentData(),
                     **richtung, **common,
                 )
                 rows = list(rows) + [
-                    _remote_zeile(r) for r in self.db.remote_in_album(key)]
+                    _remote_zeile(r, self._servername(quelle)) for r in
+                    self.db.remote_in_album(key, quelle)]
             else:
                 rows = self.db.photos_by_immich(
-                    "person_assets", "person_id", key,
+                    "person_assets", "person_id", key, quelle,
                     order=self.sort_box.currentData(), **richtung, **common,
                 )
                 rows = list(rows) + [
-                    _remote_zeile(r) for r in
-                    self.db.remote_by_link("person_assets", "person_id", key)]
+                    _remote_zeile(r, self._servername(quelle)) for r in
+                    self.db.remote_by_link("person_assets", "person_id", key,
+                                           quelle)]
 
         # „Alle Fotos" läuft endlos durch: die Zeilen werden stückweise
         # nachgeholt, wenn die Ansicht sie braucht. Gruppiert wird nach
@@ -1601,8 +2100,12 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             # Bilder, die nur auf dem Server liegen, gehoeren seit 0.3.37
             # mit in „Alle Fotos" - ein eigener Eintrag dafuer war eine
             # kuenstliche Trennung, die niemand sucht.
-            nur_server = [_remote_zeile(r) for r in self.db.remote_only(
-                order=sortierung, desc=self.sort_desc_button.isChecked())]
+            # EINFAEDELN ueber alle sichtbaren Server (Entscheidung vom
+            # 18.08.2026): ein ausgeblendeter Server liefert nichts.
+            nur_server = [_remote_zeile(r, self._servername(r["server"]))
+                          for r in self.db.remote_only(
+                order=sortierung, desc=self.sort_desc_button.isChecked(),
+                server=self._sichtbare_kennungen())]
             self.model.set_cursor(
                 cursor, group_by=gruppierung, zusatz=nur_server,
                 sortschluessel=_sortschluessel_fuer(sortierung),
@@ -1645,8 +2148,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             parts.append("exiftool fehlt")
         if not self.db.has_fts:
             parts.append("Volltextsuche nicht verfügbar (LIKE-Fallback)")
-        if self.config["immich_url"]:
-            gesamt, abgeglichen = self.db.sync_counts()
+        if self._hauptserver() is not None:
+            gesamt, abgeglichen = self.db.sync_counts(self._serverkennung())
             parts.append(f"{abgeglichen}/{gesamt} mit Immich")
         else:
             parts.append("Immich nicht eingerichtet")
@@ -1706,14 +2209,16 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             # Menue anbietet (keine Datei, keine Bewertung) - hier gibt
             # es genau die zwei sinnvollen Sachen.
             menu = QMenu(self)
-            person_id = self.model.row_data(gesichter[0])["person_id"]
+            gesicht = self.model.row_data(gesichter[0])
+            person_id = gesicht["person_id"]
+            quelle = self._server_von(gesicht)
             benennen = menu.addAction(
                 "Person benennen …",
                 lambda: self._person_umbenennen(person_id))
             zusammen = menu.addAction(
                 "In eine benannte Person schieben …",
-                lambda: self._gesicht_einordnen(person_id))
-            hat_server = self.model._immich_client is not None
+                lambda: self._gesicht_einordnen(person_id, quelle))
+            hat_server = self.model.client_fuer(quelle) is not None
             for aktion in (benennen, zusammen):
                 aktion.setEnabled(hat_server and len(gesichter) == 1)
             menu.exec(self.grid.viewport().mapToGlobal(position))
@@ -1753,6 +2258,12 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                        self._export_auswahl)
         menu.addAction(f"In vorläufige Sammlung übernehmen ({count})\tS",
                        self._sammlung_von_auswahl)
+        verschieben = menu.addAction(
+            f"{count} Aufnahme(n) in einen Ordner verschieben …",
+            self._bilder_verschieben)
+        verschieben.setEnabled(self._verschiebe_thread is None)
+        if self._verschiebe_thread is not None:
+            verschieben.setToolTip("Es läuft schon ein Umzug")
         menu.addSeparator()
 
         stars = menu.addMenu("Bewertung")
@@ -1843,10 +2354,14 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         """Farbmarkierung setzen; index=None entfernt sie."""
         text = marks.label_text(index, self._label_set()) if index is not None else ""
         failed: list[str] = []
+        uebergangen = 0
 
         for row in rows:
             item = self.model.row_data(row)
             if item is None:
+                continue
+            if item.get("_remote"):
+                uebergangen += 1       # wie bei den Sternen: keine Datei
                 continue
             for target in self._rating_targets(item):
                 self.db.set_label(target["id"], text)
@@ -1863,10 +2378,17 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                 "Der Index wurde aktualisiert, aber diese Dateien nicht:\n\n"
                 + "\n".join(failed[:10]),
             )
+        if uebergangen and uebergangen == len(rows):
+            self.statusBar().showMessage(
+                "Nur auf dem Server: Eine Farbe braucht eine lokale Datei — "
+                "erst herunterladen (Rechtsklick)", 6000)
+            return
         wording = text or "keine Farbe"
+        extra = (f", {uebergangen} nur auf dem Server übergangen"
+                 if uebergangen else "")
         self.statusBar().showMessage(
-            f"{len(rows)} Aufnahme(n) markiert: {wording}", 4000
-        )
+            f"{len(rows) - uebergangen} Aufnahme(n) markiert: {wording}{extra}",
+            4000)
 
     def _rating_targets(self, item: dict) -> list[dict]:
         """Die Dateien, die eine Bewertung tatsächlich betrifft."""
@@ -1920,7 +2442,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         """
         zeile = self.model.row_data(index.row()) or {}
         if zeile.get("_person"):
-            if self.model._immich_client is not None:
+            if self.model.client_fuer(self._server_von(zeile)) is not None:
                 self._person_umbenennen(zeile["person_id"])
             return
         self._show_loupe(index.row())
@@ -1982,7 +2504,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.zoom_label.setText(f"{faktor * 100:.0f} %")
 
     def _crop_button_geschaltet(self, an: bool) -> None:
-        """Knopf und Taste R sollen dasselbe tun."""
+        """Knopf und Taste C sollen dasselbe tun."""
         if an != self._crop_mode:
             self._toggle_crop_mode(an)
 
@@ -2182,7 +2704,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             parts.append(
                 f'<span style="background:{colour}; color:{colour}">'
                 f'&nbsp;&nbsp;&nbsp;&nbsp;</span> '
-                f'<span style="color:{colour}">{item.get("label")}</span>'
+                f'<span style="color:{colour}">'
+                f'{_html_escape(item.get("label") or "")}</span>'
             )
         if not self.canvas.is_fit:
             parts.append(
@@ -2735,7 +3258,15 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             if not pfad:
                 ohne_datei += 1
                 continue
-            auftraege.append((pfad, self.db.load_edits(pfad)))
+            # Beim Stapel bearbeitet die Lupe das JPEG. Gibt es dort
+            # Schritte, wird auch das JPEG ausgegeben - sonst fehlte die
+            # Bearbeitung im Export, ohne dass es jemand merkt.
+            bearbeitet = str(item.get("thumb_path") or pfad)
+            schritte = self.db.load_edits(bearbeitet)
+            if schritte:
+                auftraege.append((bearbeitet, schritte))
+            else:
+                auftraege.append((pfad, self.db.load_edits(pfad)))
 
         if not auftraege:
             QMessageBox.information(
@@ -2959,9 +3490,12 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self._sammlung_von_auswahl()
             return True
 
+        # Strg+0: in der Lupe einpassen, im Raster die Farbe entfernen
         if ctrl and key in (Qt.Key.Key_0, Qt.Key.Key_9):
             if self.in_loupe:
                 self.canvas.fit()
+            elif key == Qt.Key.Key_0:
+                self._label_here(None)
             return True
 
         if ctrl and key == Qt.Key.Key_F:
@@ -2979,10 +3513,6 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if ctrl and key == Qt.Key.Key_D:
             self.grid.clearSelection()
             return True
-        if ctrl and key == Qt.Key.Key_0:
-            self._label_here(None)
-            return True
-
         if key == Qt.Key.Key_Right:
             self._step(1)
             return True
@@ -3149,6 +3679,14 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if self._scan_thread is not None:
             self.statusBar().showMessage("Es läuft bereits ein Durchlauf", 3000)
             return
+        # Waehrend ein Umzug laeuft, darf NICHT eingelesen werden: der
+        # Scanner wuerde die schon verschobenen Dateien als verschwunden
+        # zaehlen und ihre Zeilen loeschen - samt Bearbeitungen und
+        # Immich-Zuordnung, die der Umzug gerade nachzieht.
+        if self._verschiebe_thread is not None:
+            self.statusBar().showMessage(
+                "Erst ist der Umzug fertig, dann wird eingelesen.", 4000)
+            return
         roots = self.config.libraries
         if not roots:
             self._first_run_hint()
@@ -3218,6 +3756,9 @@ class MainWindow(ServerbilderMixin, QMainWindow):
 
         for key, value in values.items():
             self.config[key] = value
+        # Adresse, Schlüssel und Rechte gehören in den Servereintrag,
+        # nicht in die alten Einzelschlüssel.
+        dialog.server_uebernehmen(self.config)
 
         # Entfernte Ordner aus dem Index werfen. Die Dateien bleiben liegen.
         entfernt = 0
@@ -3237,7 +3778,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
 
         # Zeigte die Ansicht gerade einen entfernten Ordner? Dann leeren.
         if (self._selection and self._selection[0] == "folder"
-                and any(self._selection[1].startswith(f) for f in removed)):
+                and any(liegt_darin(Path(f), Path(self._selection[1]))
+                        for f in removed)):
             self._selection = None
         self._refresh_view()
         self._update_status()
@@ -3261,6 +3803,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(stylesheet)
+        if self.styleSheet():          # Fenster ohne main.py erzeugt
+            self.setStyleSheet(stylesheet)
         self.tree.viewport().update()
         self.grid.viewport().update()
         self.canvas.viewport().update()
@@ -3281,16 +3825,16 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             root_path = Path(root)
             if not root_path.is_dir():
                 continue
-            paths.append(str(root_path))
-            try:
-                for sub in root_path.rglob("*"):
-                    if len(paths) >= 400:
-                        break
-                    if (sub.is_dir() and not sub.name.startswith(".")
-                            and not self.config.is_excluded(str(sub))):
-                        paths.append(str(sub))
-            except OSError:
-                continue
+            # os.walk statt rglob: rglob fragte für JEDE Datei einzeln,
+            # ob sie ein Ordner ist, und lief auch in ausgeschlossene
+            # Zweige hinein - das alles im Fensterfaden.
+            for ordner, unter, _dateien in os.walk(root_path):
+                if len(paths) >= 400:
+                    break
+                paths.append(ordner)
+                unter[:] = sorted(
+                    u for u in unter if not u.startswith(".")
+                    and not self.config.is_excluded(os.path.join(ordner, u)))
         if paths:
             self._watcher.addPaths(paths)
 
@@ -3301,12 +3845,19 @@ class MainWindow(ServerbilderMixin, QMainWindow):
 
     def _changed_settled(self) -> None:
         """Es ist Ruhe eingekehrt: neu einlesen, danach abgleichen."""
-        if not self._dirty or self._scan_thread is not None:
+        if not self._dirty:
+            return
+        if self._verschiebe_thread is not None or self._scan_thread is not None:
+            # Nicht verwerfen, nur vertagen: der Umzug aendert gerade
+            # selbst an den Ordnern herum, und ein laufender Durchlauf
+            # war an diesem Ordner vielleicht schon vorbei.
+            self._watch_delay.start()
             return
         self._dirty = False
         self._sync_quiet = False
         self._sync_after_scan = False
-        self._sync_after_scan = bool(self.config["immich_auto"])
+        self._sync_after_scan = any(k.auto for k in
+                                    self.config.sichtbare_server())
         self._rescan()
 
     def _show_diagnose(self) -> None:
@@ -3346,7 +3897,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         gesamt, offen = self.db.counts()
         zeile("Bilder im Index", f"{gesamt}")
         zeile("ohne Metadaten", f"{offen}",
-              "F5 lässt den Rest nachlaufen" if offen else "")
+              "Umschalt+F5 lässt den Rest nachlaufen" if offen else "")
 
         # Stand der Kacheln in der laufenden Ansicht - das ist die Frage,
         # um die es geht: erscheinen Vorschauen oder nicht?
@@ -3444,13 +3995,15 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if server_zeilen:
             erste = next((self.model.row_data(r) for r in self.model.photo_rows()
                           if (self.model.row_data(r) or {}).get("_remote")), None)
-            client = getattr(self.model, "_immich_client", None)
+            client = self.model.client_fuer(self._serverkennung())
             zeile("Immich-Client",
                   "vom Fenster" if client is not None else "keiner - wird bei Bedarf gebaut")
             if erste:
                 t = time.perf_counter()
                 try:
-                    daten = remote_thumbs.fetch(client, erste["immich_id"])
+                    daten = remote_thumbs.fetch(
+                        client, erste["immich_id"],
+                        server=erste.get("server", ""))
                 except Exception as fehler:
                     daten = None
                     remote_thumbs._letzte_meldung = f"Ausnahme: {fehler}"
@@ -3489,6 +4042,21 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.statusBar().showMessage(f"{removed} Vorschaubilder gelöscht", 4000)
 
     def closeEvent(self, event) -> None:
+        if self._verschiebe_thread is not None:
+            # Erst zu Ende bringen, dann schließen. Vorher wartete das
+            # Fenster 15 s und riss den Umzug danach ab; der Index erfuhr
+            # von den schon verschobenen Dateien gar nichts mehr.
+            self._beenden_nach_umzug = True
+            if isinstance(self._verschiebe_worker, DateienWorker):
+                self._verschiebe_worker.abbrechen()
+            self.sync_label.setText(
+                "Der Umzug wird noch fertig, dann schließt Wimmich.")
+            self.sync_label.setVisible(True)
+            event.ignore()
+            return
+        if self._save_delay.isActive():
+            self._save_delay.stop()
+            self._save_edits()
         if self._scan_worker is not None:
             self._scan_worker.cancel()
         self._sync_timer.stop()
@@ -3561,7 +4129,7 @@ def _sortschluessel_fuer(sortierung: str):
     return lambda item: str(item.get("taken_at") or "")
 
 
-def _person_zeile(row) -> dict:
+def _person_zeile(row, server: str = "") -> dict:
     """Ein unbenanntes Gesicht als Modellzeile fuers Raster.
 
     Dieselben Schluessel wie eine Bildzeile, damit Raster und Delegate
@@ -3573,6 +4141,7 @@ def _person_zeile(row) -> dict:
         "id": -1,
         "_person": True,
         "person_id": row["id"],
+        "server": server,
         "immich_id": "",
         "path": "",
         "filename": "(ohne Namen)",
@@ -3586,20 +4155,27 @@ def _person_zeile(row) -> dict:
     }
 
 
-def _remote_zeile(row) -> dict:
+def _remote_zeile(row, servername: str = "") -> dict:
     """Serverbild als Modellzeile.
 
     Bekommt bewusst dieselben Schluessel wie eine lokale Zeile, damit
     Raster und Lupe nichts Besonderes wissen muessen - erkennbar ist es
     allein an _remote. path bleibt leer: es GIBT keine lokale Datei.
+
+    servername steht an der Stelle, wo sonst der Ordner steht. Bei
+    mehreren Servern war bisher nicht zu sehen, WOHER ein Treffer kommt
+    (offener Punkt vom 18.08.2026) - und genau das ist die Frage, wenn
+    zwei Server nebeneinander laufen.
     """
     return {
         "id": -1,
         "_remote": True,
+        "server": row["server"],
         "immich_id": row["immich_id"],
         "path": "",
         "filename": row["filename"] or "(ohne Namen)",
-        "folder": "Nur auf dem Server",
+        "folder": (f"Nur auf dem Server: {servername}" if servername
+                   else "Nur auf dem Server"),
         "taken_at": row["taken_at"],
         "width": row["width"],
         "height": row["height"],
@@ -3702,7 +4278,7 @@ KEY_HELP = """<b>Belegung wie in Cammello</b><table cellpadding="3">
 <tr><td>Pos1 / Ende</td><td>erstes / letztes Bild</td></tr>
 <tr><td>0–5</td><td>Sterne</td></tr>
 <tr><td>6 7 8 9</td><td>Rot, Gelb, Grün, Blau</td></tr>
-<tr><td>Strg+0</td><td>Farbmarkierung entfernen</td></tr>
+<tr><td>Strg+0</td><td>Farbmarkierung entfernen (im Raster)</td></tr>
 <tr><td>X</td><td>ablehnen</td></tr>
 <tr><td>M</td><td>Ziffern umschalten: Sterne ⇄ Farben</td></tr>
 <tr><td>E</td><td>Lupe</td></tr>
@@ -3731,7 +4307,7 @@ gleiche Ziffer nochmal: hoch ⇄ quer</td></tr>
 <tr><td>Strg+A / Strg+D</td><td>alles wählen / Auswahl aufheben</td></tr>
 <tr><td>Strg+Z</td><td>Bearbeitungsschritt zurück</td></tr>
 <tr><td>Strg+F</td><td>in die Suchleiste; Enter führt zurück</td></tr>
-<tr><td>F5 / F6</td><td>neu einlesen / Immich abgleichen</td></tr>
+<tr><td>Umschalt+F5 / F6</td><td>neu einlesen / Immich abgleichen</td></tr>
 <tr><td>Strg+,</td><td>Einstellungen</td></tr>
 </table>
 <p style="color:#8e8e9c">Wimmich {version} — freie Software unter der

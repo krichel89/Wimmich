@@ -127,7 +127,7 @@ QPushButton:hover {{ background: {HOVER}; }}
 QPushButton:checked {{
     background: {ACCENT_DIM};
     border-color: {ACCENT};
-    color: #ffffff;
+    color: {TEXT};
 }}
 
 /* Ordnerbaum */
@@ -145,7 +145,7 @@ QTreeWidget::item {{
 QTreeWidget::item:hover {{ background: {HOVER}; color: {TEXT}; }}
 QTreeWidget::item:selected {{
     background: {ACCENT_DIM};
-    color: #ffffff;
+    color: {TEXT};
 }}
 QTreeWidget::branch {{ background: transparent; }}
 
@@ -234,7 +234,7 @@ QListWidget {{
 }}
 QListWidget::item {{ padding: 6px 8px; border-radius: 5px; }}
 QListWidget::item:hover {{ background: {HOVER}; }}
-QListWidget::item:selected {{ background: {ACCENT_DIM}; color: #ffffff; }}
+QListWidget::item:selected {{ background: {ACCENT_DIM}; color: {TEXT}; }}
 
 QSpinBox {{
     background: {ELEVATED};

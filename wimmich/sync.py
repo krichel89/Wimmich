@@ -23,7 +23,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
-from .config import DB_PATH
+from .config import DB_PATH, Serverkonto
 from .db import Database
 from .immich import (ImmichClient, ImmichError, SyncResult, file_checksum,
                      ist_dauerhafter_fehler)
@@ -41,13 +41,21 @@ class SyncWorker(QObject):
     finished = pyqtSignal(object)            # SyncResult
     failed = pyqtSignal(str)
 
-    def __init__(self, base_url: str, api_key: str, upload: bool = True,
+    def __init__(self, konten: list[Serverkonto],
+                 ordner: dict[str, list[str]] | None = None,
                  fetch_albums: bool = True, fetch_people: bool = True,
                  fetch_remote: bool = True, parallel: int = PARALLEL_VORGABE) -> None:
+        """konten sind die Server, die dieser Lauf abklappert.
+
+        ordner sagt je Serverkennung, welche Bibliotheksordner dorthin
+        gehören. Fehlt ein Eintrag oder ist er leer, wird für diesen
+        Server NICHTS hochgeladen (Entscheidung vom 18.08.2026) - der
+        Abgleich holt dann nur Alben, Personen und den Spiegel.
+        """
         super().__init__()
-        self._base_url = base_url
-        self._api_key = api_key
-        self._upload = upload
+        self._konten = list(konten)
+        self._ordner = dict(ordner or {})
+        self._server = ""            # Kennung des gerade laufenden Servers
         self._fetch_albums = fetch_albums
         self._fetch_people = fetch_people
         self._fetch_remote = fetch_remote
@@ -58,6 +66,7 @@ class SyncWorker(QObject):
         self._zurueckgestellt: set[int] = set()
         self._letzter_fehler = ""
         self._abgelehnte_typen: set[str] = set()
+        self._vorsatz = ""           # Servername vor jeder Meldung
 
     def cancel(self) -> None:
         self._cancel = True
@@ -75,52 +84,95 @@ class SyncWorker(QObject):
         if not force and (now - self._last_progress) < PROGRESS_INTERVAL:
             return
         self._last_progress = now
-        self.progress.emit(message, done, total)
+        self.progress.emit(self._vorsatz + message, done, total)
 
     @pyqtSlot()
     def run(self) -> None:
+        """Ein Lauf über ALLE Server, nacheinander.
+
+        Ein Server, der nicht antwortet, beendet den Lauf nicht: sein
+        Fehler kommt in die Fehlerliste, die übrigen werden trotzdem
+        abgeglichen. Nur wenn KEIN einziger Server erreichbar war, geht
+        failed heraus - dann hat der Lauf nichts geschafft und das soll
+        auch so aussehen.
+        """
         result = SyncResult()
+        mehrere = len(self._konten) > 1
+        gelungen = 0
         try:
-            client = ImmichClient(self._base_url, self._api_key)
-            info = client.connect()
-            self._report(
-                f"Verbunden mit Immich {info.version or '?'}"
-                + (f" als {info.user}" if info.user else ""), 0, 0, force=True)
-
+            if not self._konten:
+                self.failed.emit("Kein Immich-Server eingerichtet")
+                return
             self._db = Database(DB_PATH)
-            # Alben und Personen ZUERST: die sind in Sekunden da und
-            # erscheinen sofort im Baum. Die Bilder danach koennen Stunden
-            # dauern - stuenden sie davor, saehe Harald tagelang keine
-            # Alben, obwohl der Abgleich laeuft.
-            if not self._cancel and self._fetch_albums:
-                self._sync_albums(client)
-            if not self._cancel and self._fetch_people:
-                self._sync_people(client)
-            if not self._cancel and self._fetch_remote:
-                self._sync_remote(client, result)
-            self._db.commit()
-            self._match_and_upload(client, result)
-
-            # Eigene Albenaenderungen ZULETZT: erst jetzt haben die
-            # gerade hochgeladenen Bilder eine Immich-Kennung.
-            if not self._cancel and self._fetch_albums:
-                self._push_albums(client, result)
-
-            self._db.commit()
+            for konto in self._konten:
+                if self._cancel:
+                    break
+                self._server = konto.kennung
+                self._vorsatz = f"{konto.anzeige}: " if mehrere else ""
+                # Jeder Server bekommt seine eigene Merkliste, sonst
+                # bliebe eine bei Server A gescheiterte Datei auch bei
+                # Server B liegen.
+                self._zurueckgestellt = set()
+                self._abgelehnte_typen = set()
+                try:
+                    self._ein_server(konto, result)
+                    gelungen += 1
+                except ImmichError as exc:
+                    result.errors.append(f"{konto.anzeige}: {exc}")
+                    self._report(f"nicht erreichbar — {exc}", 0, 0, force=True)
+            self._vorsatz = ""
+            if self._konten and not gelungen and not self._cancel:
+                letzter = result.errors[-1] if result.errors else "unbekannt"
+                self.failed.emit(letzter)
+                return
             self.finished.emit(result)
-        except ImmichError as exc:
-            self.failed.emit(str(exc))
         except Exception as exc:      # Hintergrundthread darf nicht still sterben
             self.failed.emit(f"Unerwarteter Fehler: {exc}")
         finally:
             if self._db is not None:
                 self._db.close()
 
+    def _ein_server(self, konto: Serverkonto, result: SyncResult) -> None:
+        """Der bisherige Ablauf - jetzt für genau einen Server."""
+        client = ImmichClient(konto.url, konto.key)
+        info = client.connect()
+        self._report(
+            f"Verbunden mit Immich {info.version or '?'}"
+            + (f" als {info.user}" if info.user else ""), 0, 0, force=True)
+
+        # Alben und Personen ZUERST: die sind in Sekunden da und
+        # erscheinen sofort im Baum. Die Bilder danach koennen Stunden
+        # dauern - stuenden sie davor, saehe Harald tagelang keine
+        # Alben, obwohl der Abgleich laeuft.
+        if not self._cancel and self._fetch_albums:
+            self._sync_albums(client)
+        if not self._cancel and self._fetch_people and konto.people:
+            self._sync_people(client)
+        if not self._cancel and self._fetch_remote:
+            self._sync_remote(client, result)
+        self._db.commit()
+        self._match_and_upload(client, result, konto)
+
+        # Eigene Albenaenderungen ZULETZT: erst jetzt haben die
+        # gerade hochgeladenen Bilder eine Immich-Kennung.
+        if not self._cancel and self._fetch_albums:
+            self._push_albums(client, result)
+        self._db.commit()
+
     # -- Bilder --------------------------------------------------------
 
-    def _match_and_upload(self, client: ImmichClient, result: SyncResult) -> None:
-        total, synced = self._db.sync_counts()
-        offen = total - synced
+    def _match_and_upload(self, client: ImmichClient, result: SyncResult,
+                          konto: Serverkonto) -> None:
+        if not konto.upload:
+            self._report("Hochladen ist für diesen Server abgeschaltet",
+                         0, 0, force=True)
+            return
+        roots = self._ordner.get(konto.kennung, [])
+        if not roots:
+            self._report("keinem Ordner zugeordnet — nichts hochzuladen",
+                         0, 0, force=True)
+            return
+        offen = self._db.unsynced_count(self._server, roots)
         if not offen:
             self._report("Alle Bilder sind bereits zugeordnet", 0, 0, force=True)
             return
@@ -129,7 +181,9 @@ class SyncWorker(QObject):
         done = 0
         misserfolge = 0
         while not self._cancel:
-            rows = [r for r in self._db.unsynced(CHECK_BATCH + len(self._zurueckgestellt))
+            rows = [r for r in self._db.unsynced(
+                        self._server, roots,
+                        CHECK_BATCH + len(self._zurueckgestellt))
                     if r["id"] not in self._zurueckgestellt][:CHECK_BATCH]
             if not rows:
                 break
@@ -155,7 +209,7 @@ class SyncWorker(QObject):
                         result.failed += 1
                         result.errors.append(f"{row['filename']}: {exc}")
                         # Damit die Schleife nicht ewig dieselbe Datei zieht
-                        self._db.set_immich(row["id"], "", None)
+                        self._db.set_immich(row["path"], self._server, "", None)
                         continue
                     self._db.set_checksum(row["id"], checksum)
                 key = str(row["id"])
@@ -178,16 +232,18 @@ class SyncWorker(QObject):
                     break
                 row = by_id[key]
                 if asset_id:
-                    self._db.set_immich(int(key), asset_id, row["checksum"])
+                    self._db.set_immich(row["path"], self._server, asset_id,
+                                        row["checksum"])
                     result.already_there += 1
                     done += 1
-                elif self._upload:
+                elif konto.upload:
                     hochzuladen.append(key)
                     continue
                 else:
                     # Nicht hochladen: leere Kennung merken, damit die Datei
                     # nicht in jedem Durchlauf erneut geprüft wird.
-                    self._db.set_immich(int(key), "", row["checksum"])
+                    self._db.set_immich(row["path"], self._server, "",
+                                        row["checksum"])
                     done += 1
                 self._report(f"Abgeglichen: {done} von {offen}", done, offen)
 
@@ -213,7 +269,7 @@ class SyncWorker(QObject):
                     row = by_id[key]
                     self._report(f"Lade hoch: {row['filename']} ({done} von {offen})",
                                  done, offen)
-                    if self._verbuche_upload(int(key), row, asset_id, duplikat,
+                    if self._verbuche_upload(row, asset_id, duplikat,
                                              fehler, result):
                         misserfolge = 0
                     else:
@@ -260,7 +316,7 @@ class SyncWorker(QObject):
         except (ImmichError, OSError) as exc:
             return None, False, exc
 
-    def _verbuche_upload(self, photo_id: int, row: dict, asset_id, duplikat,
+    def _verbuche_upload(self, row: dict, asset_id, duplikat,
                          fehler, result: SyncResult) -> bool:
         """Ergebnis eines Uploads in die Datenbank schreiben."""
         if fehler is not None:
@@ -269,14 +325,16 @@ class SyncWorker(QObject):
                 result.errors.append(f"{row['filename']}: {fehler}")
             self._letzter_fehler = str(fehler)
             if ist_dauerhafter_fehler(str(fehler)):
-                self._db.set_immich(photo_id, "", row.get("checksum"))
+                self._db.set_immich(row["path"], self._server, "",
+                                    row.get("checksum"))
                 result.skipped += 1
                 result.failed -= 1
                 self._abgelehnte_typen.add(Path(row["path"]).suffix.lower())
                 return True
             return False
 
-        self._db.set_immich(photo_id, asset_id or "", row.get("checksum"))
+        self._db.set_immich(row["path"], self._server, asset_id or "",
+                            row.get("checksum"))
         if duplikat:
             result.already_there += 1
         else:
@@ -301,7 +359,8 @@ class SyncWorker(QObject):
             if not elemente:
                 break
             self._db.upsert_remote(
-                [_remote_eintrag(e) for e in elemente if e.get("id")], jetzt)
+                [_remote_eintrag(e) for e in elemente if e.get("id")], jetzt,
+                self._server)
             gesamt += len(elemente)
             self._report(f"Serverbilder: {gesamt} gelesen", gesamt, 0)
             self._db.commit()
@@ -310,7 +369,7 @@ class SyncWorker(QObject):
             seite += 1
 
         if not self._cancel:
-            entfernt = self._db.prune_remote(jetzt)
+            entfernt = self._db.prune_remote(jetzt, self._server)
             self._report(f"Serverbilder: {gesamt} bekannt"
                          + (f", {entfernt} nicht mehr vorhanden" if entfernt else ""),
                          gesamt, gesamt, force=True)
@@ -319,7 +378,7 @@ class SyncWorker(QObject):
 
     def _sync_albums(self, client: ImmichClient) -> None:
         albums = client.albums()
-        self._db.replace_albums(albums)
+        self._db.replace_albums(albums, self._server)
         self._report(f"{len(albums)} Alben geholt", 0, len(albums), force=True)
 
         for index, album in enumerate(albums, start=1):
@@ -330,7 +389,7 @@ class SyncWorker(QObject):
             except ImmichError:
                 continue
             self._db.set_album_assets(
-                self._db.album_id_fuer_immich(album.id) or album.id,
+                self._db.album_id_fuer_immich(album.id, self._server) or album.id,
                 [a["id"] for a in assets if a.get("id")]
             )
             self._report(f"Alben: {index} von {len(albums)}", index, len(albums))
@@ -345,7 +404,7 @@ class SyncWorker(QObject):
         gelegt werden. Was noch keine hat, bleibt vorgemerkt und geht
         beim nächsten Abgleich mit - das Album bleibt deshalb „dirty".
         """
-        offen = self._db.album_dirty()
+        offen = self._db.album_dirty(self._server)
         if not offen:
             return
         self._report(f"Alben schieben: 0 von {len(offen)}", 0, len(offen),
@@ -360,6 +419,7 @@ class SyncWorker(QObject):
             entfernt = self._album_kennungen(album_id, entfernt=True)
             vollstaendig = not self._album_wartet(album_id)
 
+            bekannt: set[str] = set()
             try:
                 if not immich_id:
                     immich_id = client.create_album(album["name"],
@@ -382,8 +442,11 @@ class SyncWorker(QObject):
                 result.errors.append(f"Album {album['name']}: {exc}")
                 continue
 
-            # Spiegel nachziehen, damit der Baum sofort stimmt
-            self._db.set_album_assets(album_id, sorted(zugeordnet - entfernt))
+            # Spiegel nachziehen, damit der Baum sofort stimmt. Was der
+            # Server schon hatte, gehört dazu - sonst zeigte das Album bis
+            # zum nächsten Abgleich nur noch die eigenen Zuordnungen.
+            self._db.set_album_assets(
+                album_id, sorted((bekannt | zugeordnet) - entfernt))
             if vollstaendig:
                 self._db.album_sauber(album_id, immich_id)
             else:
@@ -397,7 +460,7 @@ class SyncWorker(QObject):
     def _album_kennungen(self, album_id: str, entfernt: bool) -> set[str]:
         """Immich-Kennungen der lokalen Albumeinträge.
 
-        Lokale Dateien steuern ihre Kennung über photos.immich_id bei -
+        Lokale Dateien steuern ihre Kennung über photo_assets bei -
         wer noch nicht hochgeladen ist, hat keine und fällt hier heraus.
         """
         ids: set[str] = set()
@@ -405,7 +468,7 @@ class SyncWorker(QObject):
             if zeile["immich_id"]:
                 ids.add(zeile["immich_id"])
             elif zeile["path"]:
-                kennung = self._db.immich_id_fuer_pfad(zeile["path"])
+                kennung = self._db.immich_id_fuer_pfad(zeile["path"], self._server)
                 if kennung:
                     ids.add(kennung)
         return ids
@@ -414,13 +477,14 @@ class SyncWorker(QObject):
         """Steht noch ein Bild ohne Immich-Kennung im Album?"""
         for zeile in self._db.album_eintraege(album_id, entfernt=False):
             if (not zeile["immich_id"] and zeile["path"]
-                    and not self._db.immich_id_fuer_pfad(zeile["path"])):
+                    and not self._db.immich_id_fuer_pfad(zeile["path"],
+                                                         self._server)):
                 return True
         return False
 
     def _sync_people(self, client: ImmichClient) -> None:
         people = client.people()
-        self._db.replace_people(people)
+        self._db.replace_people(people, self._server)
         self._report(f"{len(people)} Personen geholt", 0, len(people), force=True)
 
         for index, person in enumerate(people, start=1):

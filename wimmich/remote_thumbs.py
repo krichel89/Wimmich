@@ -17,24 +17,77 @@ import threading
 import time
 from pathlib import Path
 
-from .config import CACHE_DIR, Config
+from .config import CACHE_DIR, ERSTER_SERVER, Config
 
 REMOTE_DIR = CACHE_DIR / "remote"
 
 _sperre = threading.Lock()
 _client_sperre = threading.Lock()
-_ersatz_client = None
+_ersatz_clients: dict[str, object] = {}
 _letzte_meldung = ""
-# Ist der Server nicht erreichbar, wird bis zu diesem Zeitpunkt gar
-# nicht mehr gefragt. Ohne diese Sperre wartet JEDE Kachel und jede
-# Lupe erneut die volle Zeitgrenze ab - das Fenster steht dann.
-_tot_bis = 0.0
+# Ist ein Server nicht erreichbar, wird bis zu diesem Zeitpunkt gar
+# nicht mehr bei IHM gefragt. Ohne diese Sperre wartet JEDE Kachel und
+# jede Lupe erneut die volle Zeitgrenze ab - das Fenster steht dann.
+# Je Server ein eigener Zeitpunkt: ein hängender Server B darf die
+# Vorschauen von Server A nicht mit ausbremsen.
+_tot_bis: dict[str, float] = {}
 TOTPAUSE = 30.0
+_umzug_geprueft = False
 
 
-def server_gilt_als_tot() -> bool:
-    """Wird der Server gerade uebersprungen? - fuer Meldung und Diagnose."""
-    return time.monotonic() < _tot_bis
+def _tot(server: str) -> bool:
+    return time.monotonic() < _tot_bis.get(server, 0.0)
+
+
+def _stirbt(server: str) -> None:
+    _tot_bis[server] = time.monotonic() + TOTPAUSE
+
+
+def server_gilt_als_tot(server: str = "") -> bool:
+    """Wird ein Server gerade uebersprungen? - fuer Meldung und Diagnose.
+
+    Ohne Angabe: gilt IRGENDEIN Server als tot.
+    """
+    if server:
+        return _tot(server)
+    return any(time.monotonic() < wann for wann in _tot_bis.values())
+
+
+def _serverordner(server: str) -> Path:
+    """Je Server ein eigener Unterordner im Cache.
+
+    Muss sein: dieselbe Immich-Kennung auf zwei Servern wäre sonst
+    dieselbe Datei, und Server B bekäme die Vorschau von Server A.
+    """
+    sauber = "".join(z for z in (server or ERSTER_SERVER)
+                     if z.isalnum() or z in "-_") or "unbekannt"
+    return REMOTE_DIR / sauber
+
+
+def _altbestand_umziehen() -> int:
+    """Einmalig: der flache Cache von früher wandert nach ERSTER_SERVER.
+
+    Vor Schema 12 lagen alle Vorschauen direkt in REMOTE_DIR, weil es
+    nur einen Server gab. Sie werden verschoben statt weggeworfen -
+    das ist ein Umbenennen im selben Dateisystem und spart das erneute
+    Holen von zigtausend Kacheln.
+    """
+    global _umzug_geprueft
+    if _umzug_geprueft:
+        return 0
+    _umzug_geprueft = True
+    if not REMOTE_DIR.exists():
+        return 0
+    ziel = _serverordner(ERSTER_SERVER)
+    anzahl = 0
+    for datei in sorted(REMOTE_DIR.glob("*.jpg")):
+        try:
+            ziel.mkdir(parents=True, exist_ok=True)
+            datei.replace(ziel / datei.name)
+            anzahl += 1
+        except OSError:
+            break        # kein Grund, es weiter zu versuchen
+    return anzahl
 
 
 def letzte_meldung() -> str:
@@ -42,66 +95,69 @@ def letzte_meldung() -> str:
     return _letzte_meldung
 
 
-def _client_bei_bedarf():
+def _client_bei_bedarf(server: str):
     """Eigener Client, falls das Fenster keinen mitgibt.
 
     Frueher hing alles an einem Client, der EINMAL beim Start gebaut
     wurde. War der Server da gerade nicht erreichbar, blieben alle
     Serverkacheln fuer den Rest der Sitzung leer. Jetzt wird bei Bedarf
-    einer aufgebaut und behalten.
+    einer aufgebaut und behalten - je Server einer.
     """
-    global _ersatz_client, _letzte_meldung
+    global _letzte_meldung
     with _client_sperre:
-        if _ersatz_client is not None:
-            return _ersatz_client
+        vorhanden = _ersatz_clients.get(server)
+        if vorhanden is not None:
+            return vorhanden
         from .immich import ImmichClient, ImmichError
-        cfg = Config()
-        url, key = cfg["immich_url"], cfg["immich_key"]
-        if not url or not key:
-            _letzte_meldung = "Immich ist nicht eingerichtet"
+        konto = Config().server(server)
+        if konto is None or not konto.eingerichtet:
+            _letzte_meldung = "Dieser Server ist nicht eingerichtet"
             return None
-        client = ImmichClient(url, key)
+        client = ImmichClient(konto.url, konto.key)
         try:
             client.connect()
         except ImmichError as exc:
             _letzte_meldung = f"Verbindung fehlgeschlagen: {exc}"
             return None
-        _ersatz_client = client
+        _ersatz_clients[server] = client
         return client
 
 
-def cache_path(immich_id: str, gross: bool = False) -> Path:
-    """Ablageort einer Vorschau. Die Kennung ist schon eindeutig."""
+def cache_path(immich_id: str, gross: bool = False, server: str = "") -> Path:
+    """Ablageort einer Vorschau - im Ordner des jeweiligen Servers."""
     sauber = "".join(z for z in immich_id if z.isalnum() or z in "-_")
     endung = "_p.jpg" if gross else "_t.jpg"
-    return REMOTE_DIR / (sauber + endung)
+    return _serverordner(server) / (sauber + endung)
 
 
-def cached(immich_id: str, gross: bool = False) -> bytes | None:
+def cached(immich_id: str, gross: bool = False, server: str = "") -> bytes | None:
     """Vorschau aus dem Cache, ohne den Server zu fragen."""
-    pfad = cache_path(immich_id, gross)
+    _altbestand_umziehen()
+    pfad = cache_path(immich_id, gross, server)
     try:
         return pfad.read_bytes() if pfad.exists() else None
     except OSError:
         return None
 
 
-def fetch(client, immich_id: str, gross: bool = False) -> bytes | None:
+def fetch(client, immich_id: str, gross: bool = False,
+          server: str = "") -> bytes | None:
     """Vorschau liefern - aus dem Cache, sonst einmal vom Server holen.
 
     Liefert None, wenn der Server sie nicht hergibt. Das ist kein Fehler:
     die Kachel zeigt dann einen Platzhalter.
     """
-    global _letzte_meldung, _tot_bis
-    vorhanden = cached(immich_id, gross)
+    global _letzte_meldung
+    server = server or ERSTER_SERVER
+    vorhanden = cached(immich_id, gross, server)
     if vorhanden:
         return vorhanden
 
-    if time.monotonic() < _tot_bis:
+    if _tot(server):
         return None          # Server gilt gerade als nicht erreichbar
 
     if client is None:
-        client = _client_bei_bedarf()
+        client = _client_bei_bedarf(server)
     if client is None:
         return None
 
@@ -109,21 +165,21 @@ def fetch(client, immich_id: str, gross: bool = False) -> bytes | None:
         daten = client.thumbnail(immich_id, gross=gross)
     except Exception as exc:                     # Netz, Zeitgrenze, alles
         _letzte_meldung = f"{immich_id}: {exc}"
-        _tot_bis = time.monotonic() + TOTPAUSE
+        _stirbt(server)
         return None
     if not daten:
         _letzte_meldung = f"{immich_id}: Server lieferte keine Vorschau"
         if getattr(client, "letzte_vorschauversuche", None) and any(
                 "nicht erreichbar" in v or "Verbindungsfehler" in v
                 for v in client.letzte_vorschauversuche):
-            _tot_bis = time.monotonic() + TOTPAUSE
+            _stirbt(server)
         return None
-    _tot_bis = 0.0
+    _tot_bis[server] = 0.0
 
     with _sperre:
         try:
-            REMOTE_DIR.mkdir(parents=True, exist_ok=True)
-            ziel = cache_path(immich_id, gross)
+            ziel = cache_path(immich_id, gross, server)
+            ziel.parent.mkdir(parents=True, exist_ok=True)
             vorlaeufig = ziel.with_suffix(".part")
             vorlaeufig.write_bytes(daten)
             vorlaeufig.replace(ziel)
@@ -134,31 +190,33 @@ def fetch(client, immich_id: str, gross: bool = False) -> bytes | None:
 
 # -- Gesichter -----------------------------------------------------------
 
-def person_cache_path(person_id: str) -> Path:
+def person_cache_path(person_id: str, server: str = "") -> Path:
     """Ablageort eines Gesichtsbildchens - eigene Endung, gleicher Ort."""
     sauber = "".join(z for z in person_id if z.isalnum() or z in "-_")
-    return REMOTE_DIR / (sauber + "_g.jpg")
+    return _serverordner(server) / (sauber + "_g.jpg")
 
 
-def fetch_person(client, person_id: str) -> bytes | None:
+def fetch_person(client, person_id: str, server: str = "") -> bytes | None:
     """Gesichtsbildchen liefern - aus dem Cache, sonst einmal vom Server.
 
     Teilt sich mit den Bildvorschauen die Pause fuer einen toten Server:
     haengt Immich, sollen nicht auch noch fuenfzig Gesichter in die
     Zeitgrenze laufen.
     """
-    global _letzte_meldung, _tot_bis
-    pfad = person_cache_path(person_id)
+    global _letzte_meldung
+    server = server or ERSTER_SERVER
+    _altbestand_umziehen()
+    pfad = person_cache_path(person_id, server)
     try:
         if pfad.exists():
             return pfad.read_bytes()
     except OSError:
         pass
 
-    if time.monotonic() < _tot_bis:
+    if _tot(server):
         return None
     if client is None:
-        client = _client_bei_bedarf()
+        client = _client_bei_bedarf(server)
     if client is None:
         return None
 
@@ -166,14 +224,14 @@ def fetch_person(client, person_id: str) -> bytes | None:
         daten = client.person_thumbnail(person_id)
     except Exception as exc:
         _letzte_meldung = f"Gesicht {person_id}: {exc}"
-        _tot_bis = time.monotonic() + TOTPAUSE
+        _stirbt(server)
         return None
     if not daten:
         return None
-    _tot_bis = 0.0
+    _tot_bis[server] = 0.0
     with _sperre:
         try:
-            REMOTE_DIR.mkdir(parents=True, exist_ok=True)
+            pfad.parent.mkdir(parents=True, exist_ok=True)
             vorlaeufig = pfad.with_suffix(".part")
             vorlaeufig.write_bytes(daten)
             vorlaeufig.replace(pfad)
@@ -187,7 +245,7 @@ def clear() -> int:
     if not REMOTE_DIR.exists():
         return 0
     anzahl = 0
-    for datei in REMOTE_DIR.glob("*.jpg"):
+    for datei in REMOTE_DIR.glob("**/*.jpg"):
         try:
             datei.unlink()
             anzahl += 1

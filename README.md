@@ -1,4 +1,4 @@
-# Wimmich 0.3.14
+# Wimmich 0.4.3
 
 Lokale Fotoverwaltung als Picasa-Ersatz. Etappe 1: Ordnerbaum, Rasteransicht,
 Vollbild, Bewertungen, Suche über den Index, RAW+JPG als Stapel.
@@ -77,6 +77,23 @@ löscht nichts. Der SQLite-Index ist reiner Cache und darf jederzeit gelöscht
 werden — beim nächsten Einlesen ist er wieder da. Bewertungen werden zusätzlich
 in die Datei geschrieben (XMP/EXIF), bei RAW in einen Sidecar `BILD.xmp` nach
 Lightroom-Konvention. Die RAW-Datei selbst wird nie angefasst.
+
+## Lokal bauen
+
+`bauen.ps1` macht auf dem eigenen Rechner dasselbe wie die
+GitHub-Action: Abhängigkeiten holen, exiftool 13.59 beilegen, mit
+PyInstaller als `--onedir` packen, das Ergebnis prüfen und
+`Wimmich_<version>_Windows.zip` schreiben.
+
+```
+powershell -ExecutionPolicy Bypass -File bauen.ps1
+```
+
+`-MitOpenCV` packt OpenCV mit (+195 MB), `-OhneExiftool` überspringt den
+Download, wenn `build\exiftool` schon steht. Das Skript benutzt
+`.venv\Scripts\python.exe` direkt und warnt, wenn PyQt6 aus dem
+Benutzerprofil statt aus der venv kommt — dann würde gepackt, was dort
+liegt.
 
 ## Standalone-Fassung bauen
 
@@ -323,6 +340,107 @@ unangetastet.** Ausgeschlossene Ordner stehen weiter im Baum, grau und
 mit dem Zusatz „(ausgeschlossen)"; über dasselbe Menü kommen sie wieder
 zurück.
 
+## Vorläufige Sammlung
+
+Ein Korb zum Sichten, quer über Ordner, Alben und Server hinweg. **S**
+legt die Auswahl hinein; steht man schon in der Sammlung, nimmt **S**
+sie wieder heraus. Der Eintrag steht oben im Baum und zeigt die Anzahl
+mit an; über Rechtsklick lässt er sich leeren.
+
+Das ist ausdrücklich **kein Album**: nichts davon geht auf den Server,
+nichts wird umbenannt, nichts verschoben. Die Sammlung bleibt über
+Neustarts erhalten (sie steht in der `config.json`) und nimmt beides
+auf — lokale Dateien und Bilder, die nur auf dem Server liegen.
+Doppelte werden stillschweigend übergangen. Zieht ein Bibliotheksordner
+um, ziehen die Pfade in der Sammlung mit.
+
+Typischer Weg: aus mehreren Ordnern zusammentragen, in der Sammlung
+bewerten und aussortieren, danach die Übriggebliebenen in ein Album
+legen oder in einen Ordner verschieben.
+
+## Durchsicht (0.4.3)
+
+Keine neuen Funktionen, nur Korrekturen aus einer Prüfung des
+Quelltexts:
+
+- **Hochladen:** Waren Dateien gelöscht worden, hielt sich der Abgleich
+  für fertig und lud neue Bilder nicht hoch.
+- **Mehrere Server:** Löschen, Herunterladen, „Original holen“,
+  Album löschen und Gesicht einordnen gingen immer an den ersten Server.
+  Jetzt geht jedes Bild an seinen eigenen.
+- **Löschen auf dem Server:** Lehnt der Server den Papierkorb ab, fragt
+  Wimmich nach, bevor es endgültig löscht.
+- **Einstellungen:** Vor jedem Speichern entsteht `config.sicherung.json`.
+  Ist `config.json` beschädigt, nimmt Wimmich die Sicherung und hebt die
+  beschädigte Datei auf.
+- **Stapel-Export:** Bei RAW+JPEG kommen die Bearbeitungen jetzt mit; in
+  diesem Fall wird das bearbeitete JPEG ausgegeben.
+- **Suche:** Titel, Beschreibung und Stichwörter aus JPEG-Dateien werden
+  gelesen. Bei schon eingelesenen Bildern holt das der erste
+  Durchlauf einmalig nach.
+- **Gelöschte Ordner** verschwinden beim Einlesen aus dem Index, sofern
+  das Laufwerk erreichbar ist.
+- **exiftool** wird nach einem Absturz neu gestartet, und misslungenes
+  Schreiben von Sternen oder Farben wird gemeldet.
+- **Tasten:** F5 ist die Diashow, Umschalt+F5 liest neu ein.
+
+## Ordner anlegen und verschieben (seit 0.4.1)
+
+Bis 0.4.0 hat Wimmich die Bibliothek nur gelesen. Seit 0.4.1 räumt es
+auf Wunsch auch um — drei Wege, alle im Kontextmenü:
+
+| Wo | Eintrag | Was passiert |
+|---|---|---|
+| Baum, Ordner | **Neuen Unterordner anlegen …** | leerer Ordner, Baum zieht nach |
+| Baum, Ordner | **Ordner verschieben …** | Ordner samt Inhalt an eine andere Stelle |
+| Kachel | **… Aufnahme(n) in einen Ordner verschieben …** | die Auswahl in einen Zielordner |
+
+Dabei gilt:
+
+- **Es wird nie etwas überschrieben.** Liegt am Ziel schon eine Datei
+  dieses Namens, bleibt die Quelle stehen und der Fall steht hinterher
+  in der Fehlerliste.
+- **Ein Stapel wandert ganz.** Wer die Kachel einer RAW+JPEG-Aufnahme
+  verschiebt, verschiebt beide Dateien — sonst zerrisse die Aufnahme.
+- **Das XMP-Sidecar reist mit.** Bliebe es liegen, verlöre die
+  RAW-Datei Bewertung und Marke.
+- **Alles am Bild hängende wandert mit:** Bearbeitungen, eigene
+  Albenzuordnung, die Immich-Kennung je Server und die fertige Vorschau
+  im Cache. Der nächste Abgleich lädt also nichts ein zweites Mal hoch,
+  und keine Kachel muss neu gerechnet werden.
+- Zieht ein **Bibliotheksordner** um, ziehen die Einstellungen mit
+  (Bibliotheksliste, ausgeschlossene Ordner, Zuordnung Ordner → Server,
+  vorläufige Sammlung).
+- Liegt das Ziel **außerhalb** aller Bibliotheksordner, fragt Wimmich
+  ausdrücklich nach: die Bilder verschwinden dann aus Wimmich, die
+  Dateien natürlich nicht.
+- Während ein Umzug läuft, wird **nicht eingelesen** und nicht
+  abgeglichen — der Scanner hielte die schon verschobenen Dateien sonst
+  für verschwunden. Umgekehrt beginnt kein Umzug, solange eingelesen,
+  abgeglichen oder exportiert wird (seit 0.4.3).
+- **Auf ein anderes Laufwerk** wird erst vollständig kopiert, dann am
+  alten Ort gelöscht. Bricht das Kopieren ab, bleibt am Ziel nichts
+  Halbes liegen (seit 0.4.3).
+- Ist am Ziel auch nur **ein** Name eines Stapels belegt, bleibt der
+  ganze Stapel liegen (seit 0.4.3).
+
+Gemessen: 500 Dateien in 132 ms (0,26 ms je Datei, Index und
+Vorschau-Cache eingerechnet).
+
+## Welcher Server hat geantwortet? (seit 0.4.2)
+
+Sobald **zwei oder mehr** Server sichtbar sind, sagt Wimmich bei jeder
+Serverantwort dazu, woher sie kommt:
+
+- Die Serversuche meldet die Treffer aufgeschlüsselt — „7 Treffer:
+  Zuhause 5, Büro 2" — und nennt jeden Server, der nichts geliefert
+  hat, mit seinem Grund. Dieselbe Bilanz steht als Hinweis am Suchfeld.
+- Eine Kachel, zu der es keine lokale Datei gibt, trägt statt des
+  Ordners „Nur auf dem Server: Büro".
+
+Bei genau einem Server bleibt alles beim kurzen Satz von früher — dort
+wäre der Name nur Beiwerk.
+
 ## Ein Fenster, zwei Ansichten
 
 Es gibt keine eigenen Fenster mehr für Ansicht und Bearbeitung. Rechts
@@ -342,7 +460,7 @@ hier sitzen. **F1** zeigt sie im Programm.
 | Pos1 / Ende | erstes / letztes Bild |
 | 0–5 | Sterne |
 | 6 7 8 9 | Rot, Gelb, Grün, Blau |
-| Strg+0 | Farbmarkierung entfernen |
+| Strg+0 | Farbmarkierung entfernen (im Raster); in der Lupe einpassen |
 | X | ablehnen |
 | **M** | Ziffern umschalten: Sterne ⇄ Farben |
 | E | Lupe · G Raster ein/aus |
@@ -359,7 +477,8 @@ hier sitzen. **F1** zeigt sie im Programm.
 | Strg+A / Strg+D | alles wählen / Auswahl aufheben |
 | Strg+Z | Bearbeitungsschritt zurück |
 | Strg+F | in die Suchleiste; Enter führt zurück |
-| F5 / F6 | neu einlesen / Immich abgleichen · Strg+, Einstellungen |
+| F5 | Diashow starten und beenden |
+| Umschalt+F5 / F6 | neu einlesen / Immich abgleichen · Strg+, Einstellungen |
 
 Zwei Eigenheiten, die aus Cammello stammen und leicht zu übersehen sind:
 
@@ -583,7 +702,7 @@ Strg+, oder „Einstellungen" in der Werkzeugleiste. Drei Reiter:
 | Aktion | Weg |
 |---|---|
 | Bibliotheksordner aufnehmen | Einstellungen → Bibliothek |
-| Neu einlesen | F5 |
+| Neu einlesen | Umschalt+F5 (bis 0.4.2: F5, kam sich mit der Diashow in die Quere) |
 | Ordner wählen | Baum links |
 | Unterordner einbeziehen | Schalter „Unterordner" |
 | Suchen | Suchfeld oben, Enter |
@@ -626,6 +745,7 @@ Strg+, oder „Einstellungen" in der Werkzeugleiste. Drei Reiter:
 | `edits.py` | Schrittfolgen, Speichern, Anwenden |
 | `canvas.py` | Bildfläche mit Zuschnitt, Pinsel, Pipette |
 | `edit_panel.py` | Bearbeitungsleiste rechts |
+| `verschieben.py` | Dateien und Ordner verschieben (eigener Faden) |
 
 Ablageorte unter Windows:
 `%LOCALAPPDATA%\Wimmich\config\` (Einstellungen und Index),
@@ -731,6 +851,36 @@ Einrichten über „Immich einrichten": Serveradresse und API-Schlüssel
 (Immich → Kontoeinstellungen → API-Schlüssel). Der Knopf „Verbindung
 prüfen" sagt sofort, ob es klappt. Abgleich mit F6.
 
+**Mehrere Server (seit 0.4.0).** Wimmich bedient mehrere Immich-Server
+gleichzeitig. Angelegt werden sie unter Einstellungen → Immich:
+Hinzufügen, benennen, Adresse und Schlüssel eintragen. Jeder Server hat
+seine **eigene** Rechte-Merkliste, seinen eigenen Upload-Schalter und
+seinen eigenen Abstand für den laufenden Abgleich. Das Kreuzchen in der
+Serverliste **blendet einen Server aus**, ohne ihn zu löschen — er
+verschwindet dann aus dem Baum und aus „Alle Fotos".
+
+**Welcher Ordner auf welchen Server geht**, steht im Reiter Bibliothek:
+eine Zeile je Ordner, eine Spalte je Server, Kreuzchen setzen. Ein
+Ordner darf auf mehrere Server gehen. Aus einem Ordner **ohne**
+Kreuzchen wird **nichts** hochgeladen — der Reiter sagt darunter, wenn
+solche Ordner dabei sind.
+
+Weiter gilt:
+
+* Der Baum bekommt je Server einen eigenen Zweig mit Alben, Orten und
+  Personen. Bei genau einem Server bleibt es beim flachen Aufbau.
+* Ein Abgleich (F6) klappert in **einem** Lauf alle sichtbaren Server ab.
+  Ein Server, der nicht antwortet, hält die anderen nicht auf; seine
+  Meldung steht in der Fehlerliste am Ende.
+* Ein Album gehört zu genau einem Server. Beim Anlegen wird gefragt,
+  auf welchem — außer es gibt nur einen.
+* Umbenennen, Zusammenführen und Teilen gehen immer an den Server des
+  angeklickten Eintrags.
+* Bilder, die es nur auf einem Server gibt, werden in „Alle Fotos"
+  eingefädelt; die Serversuche fragt alle sichtbaren Server.
+* Dieselbe Datei kann auf mehreren Servern liegen und dort
+  unterschiedliche Kennungen haben — Wimmich hält sie auseinander.
+
 **Nötige Rechte am Schlüssel (21).** Sie stehen seit 0.3.41 auch im
 Einstellungsfenster, in Immichs eigener Gruppierung und zum Abhaken —
 Immich bietet dort nur Kreuzchen, ein Kopierblock nützt also nichts:
@@ -824,3 +974,6 @@ liegt im Klartext in der `config.json` im Benutzerprofil. Die Datei ist
 nur für den angemeldeten Benutzer lesbar, aber das ist keine
 Schlüsselverwaltung. Wer das ungern hat, legt in Immich einen eigenen
 Schlüssel nur für Wimmich an, mit genau den Rechten oben.
+
+Dasselbe gilt für `config.sicherung.json` und eine etwaige
+`config.kaputt-….json` im selben Ordner: auch darin steht der Schlüssel.

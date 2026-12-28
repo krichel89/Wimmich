@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -353,7 +354,9 @@ class ImmichClient:
             return exc.code, exc.read()
         except urllib.error.URLError as exc:
             raise ImmichError(f"Server nicht erreichbar: {exc.reason}") from exc
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            # HTTPException ist KEIN OSError: eine mittendrin abgerissene
+            # Antwort (IncompleteRead) beendete sonst den ganzen Abgleich.
             raise ImmichError(f"Verbindungsfehler: {exc}") from exc
 
     def _json(self, method: str, path: str, **kwargs):
@@ -622,9 +625,10 @@ class ImmichClient:
         """Bilder auf dem Server loeschen.
 
         Vorgabe ist der PAPIERKORB von Immich (force=false): dort laesst
-        sich das Bild zurueckholen, hier gibt es kein Rueckgaengig. Nur
-        wenn der Server damit nichts anfangen kann (aeltere Fassungen
-        ohne Papierkorb, HTTP 400), wird endgueltig geloescht.
+        sich das Bild zurueckholen, hier gibt es kein Rueckgaengig.
+        Lehnt der Server das ab, wird NICHTS geloescht: ein HTTP 400
+        kann auch eine falsche Kennung oder ein fehlendes Recht heissen.
+        Endgueltig loescht nur, wer es mit endgueltig=True verlangt.
 
         Rueckgabe: Anzahl der uebergebenen Kennungen bei Erfolg.
         """
@@ -636,10 +640,9 @@ class ImmichClient:
             status, payload = self._request("DELETE", pfad, body=koerper)
             if status < 400:
                 return len(asset_ids)
-            if status == 400 and not endgueltig:
-                # Server kennt den Papierkorb nicht -> endgueltig fragen
-                return self.delete_assets(asset_ids, endgueltig=True)
             letzter = ImmichError(_error_text(status, payload), status)
+            if status != 404:
+                break          # der Weg stimmt, der Server will nur nicht
         raise letzter or ImmichError("Löschen fehlgeschlagen")
 
     def download_original(self, asset_id: str) -> bytes | None:
