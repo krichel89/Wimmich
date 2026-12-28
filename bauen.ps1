@@ -31,7 +31,7 @@ Set-Location -Path $PSScriptRoot
 
 # Festgenagelt wie in der Action: derselbe Tag soll in einem Jahr noch
 # dasselbe Ergebnis bauen.
-$ExiftoolVersion = "13.59"
+$ExiftoolVersion = "13.71"
 $PyInstallerVersion = "6.22.0"
 
 $python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"

@@ -11,6 +11,10 @@ on:
         description: "OpenCV mitpacken (bessere Rissreparatur, +195 MB)"
         type: boolean
         default: false
+      release_tag:
+        description: "Paket an diesen Release hängen, z. B. v0.4.3 (leer = nur bauen)"
+        type: string
+        default: ""
 
 permissions:
   contents: write        # nötig, um das Ergebnis an einen Release zu hängen
@@ -18,8 +22,9 @@ permissions:
 env:
   # exiftool wird NICHT von PyInstaller gefunden - es ist kein Python-Modul,
   # sondern ein eigenes Programm. Deshalb wird es hier gezielt geholt und
-  # beigelegt. Die Version bewusst festgenagelt: so baut derselbe Tag in
-  # einem Jahr noch dasselbe Ergebnis.
+  # beigelegt. Die Version bewusst festgenagelt: so baut derselbe Tag
+  # immer dasselbe Ergebnis - solange SourceForge die Fassung vorhält.
+  # Dort liegen nur die letzten paar; 13.59 war im Dezember 2026 weg.
   #
   # Bezugsquelle ist SourceForge - exiftool.org verweist seine
   # Download-Verknüpfungen selbst dorthin, um den eigenen Server zu
@@ -27,7 +32,7 @@ env:
   # (enthält eine mitgelieferte Perl-Umgebung), NICHT das Quellarchiv
   # Image-ExifTool-<version>.tar.gz - das ist reines Perl und läuft auf
   # einem Windows-Rechner ohne Perl-Installation nicht.
-  EXIFTOOL_VERSION: "13.59"
+  EXIFTOOL_VERSION: "13.71"
   PYTHON_VERSION: "3.11"
 
 jobs:
@@ -220,7 +225,8 @@ jobs:
           retention-days: 30
 
       - name: An den Release hängen
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           files: Wimmich_${{ steps.version.outputs.version }}_Windows.zip
