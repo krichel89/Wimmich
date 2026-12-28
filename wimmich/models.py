@@ -255,7 +255,10 @@ class PhotoModel(QAbstractListModel):
     # -- Nachschub ------------------------------------------------------
 
     def canFetchMore(self, parent=QModelIndex()) -> bool:
-        return not parent.isValid() and not self._erschoepft
+        # Ohne Quelle (Raster noch leer) gäbe es nie etwas zu holen, und wer
+        # in einer Schleife nachlädt, hinge für immer - so bei Pfeiltaste.
+        return (not parent.isValid() and self._source is not None
+                and not self._erschoepft)
 
     def fetchMore(self, parent=QModelIndex()) -> None:
         if not parent.isValid():

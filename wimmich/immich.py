@@ -25,12 +25,15 @@ import base64
 import hashlib
 import http.client
 import json
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .plattform import https_kontext, netz_hinweis
 
 USER_AGENT = "Wimmich"
 TIMEOUT = 60
@@ -308,7 +311,9 @@ class ImmichClient:
         # Eigener Opener: nur so greift der Umleitungswaechter. Der
         # Standard-urlopen wuerde den Schluessel bei einer Umleitung
         # mitschicken.
-        self._opener = urllib.request.build_opener(_UmleitungsWaechter())
+        self._opener = urllib.request.build_opener(
+            _UmleitungsWaechter(),
+            urllib.request.HTTPSHandler(context=https_kontext()))
 
     @property
     def configured(self) -> bool:
@@ -353,7 +358,8 @@ class ImmichClient:
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read()
         except urllib.error.URLError as exc:
-            raise ImmichError(f"Server nicht erreichbar: {exc.reason}") from exc
+            raise ImmichError(f"Server nicht erreichbar: {exc.reason}"
+                              + netz_hinweis(exc.reason)) from exc
         except (OSError, http.client.HTTPException) as exc:
             # HTTPException ist KEIN OSError: eine mittendrin abgerissene
             # Antwort (IncompleteRead) beendete sonst den ganzen Abgleich.
@@ -473,21 +479,22 @@ class ImmichClient:
         target = Path(path)
         stat = target.stat()
         created = _iso(stat.st_mtime)
+        dateiname = unicodedata.normalize("NFC", target.name)
 
         fields = {
             "fileCreatedAt": created,
             "fileModifiedAt": created,
             "isFavorite": "false",
-            "filename": target.name,
+            "filename": dateiname,
         }
         if self.info.device_fields:
             # Ältere Server verlangen diese beiden Felder.
-            fields["deviceAssetId"] = f"{target.name}-{int(stat.st_mtime)}"
+            fields["deviceAssetId"] = f"{dateiname}-{int(stat.st_mtime)}"
             fields["deviceId"] = "wimmich"
 
         # Nur die PFADE - gelesen wird erst beim Absenden, Stueck fuer
         # Stueck. Ein 100-MB-RAW liegt so nie im Speicher.
-        files = [("assetData", target.name, str(target))]
+        files = [("assetData", dateiname, str(target))]
         if sidecar and Path(sidecar).exists():
             files.append(("sidecarData", Path(sidecar).name, str(sidecar)))
 

@@ -7,6 +7,7 @@ schreibend - er liest nur und füllt den Index.
 from __future__ import annotations
 
 import os
+import unicodedata
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
@@ -15,6 +16,7 @@ from .config import IMAGE_EXTS, RAW_EXTS
 from .db import Database
 
 from .exif import ExifTool, read_fast
+from .plattform import datei_uebergehen, ordner_uebergehen
 
 _METADATA_BATCH = 400
 _COMMIT_EVERY = 500
@@ -141,7 +143,7 @@ class ScanWorker(QObject):
         for dirpath, dirnames, filenames in os.walk(root):
             if self._cancel:
                 return
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            dirnames[:] = sorted(d for d in dirnames if not ordner_uebergehen(d))
 
             folder = str(Path(dirpath))
             self._besucht.add(folder)
@@ -161,7 +163,7 @@ class ScanWorker(QObject):
 
             for name in sorted(filenames):
                 ext = Path(name).suffix.lower()
-                if ext not in IMAGE_EXTS:
+                if ext not in IMAGE_EXTS or datei_uebergehen(name):
                     continue
                 full = str(Path(dirpath) / name)
                 # Gesehen ist gesehen, auch wenn stat() gleich scheitert:
@@ -186,7 +188,9 @@ class ScanWorker(QObject):
                     self._db.upsert_file(
                         path=full,
                         folder=folder,
-                        filename=name,
+                        # Der Mac liefert „ü" gern als u + Trema. Der Pfad
+                        # bleibt, wie er ist; Anzeige und Suche nicht.
+                        filename=unicodedata.normalize("NFC", name),
                         ext=ext,
                         is_raw=ext in RAW_EXTS,
                         filesize=stat.st_size,

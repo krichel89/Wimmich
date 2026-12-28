@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
 
 from . import theme
 from . import retouch
+from .plattform import tasten
 from .edits import (
     GEOMETRY, Step, TONE, geometry_is_neutral, tone_is_neutral,
 )
@@ -139,7 +140,7 @@ class EditPanel(QWidget):
 
         dreh = QHBoxLayout()
         links = QPushButton("↺ 90°")
-        links.setToolTip("Gegen den Uhrzeigersinn (Umschalt+R)")
+        links.setToolTip(tasten("Gegen den Uhrzeigersinn (Umschalt+R)"))
         links.clicked.connect(lambda: self.rotate_quarter.emit(-1))
         dreh.addWidget(links)
         rechts = QPushButton("↻ 90°")
@@ -211,7 +212,7 @@ class EditPanel(QWidget):
         layout.addStretch(1)
 
         layout.addWidget(_separator())
-        undo_button = QPushButton("Rückgängig  Strg+Z")
+        undo_button = QPushButton(tasten("Rückgängig  Strg+Z"))
         undo_button.clicked.connect(self.undo)
         layout.addWidget(undo_button)
         reset_button = QPushButton("Alles zurücknehmen")

@@ -15,6 +15,11 @@ on:
         description: "Paket an diesen Release hängen, z. B. v0.4.3 (leer = nur bauen)"
         type: string
         default: ""
+      plattform:
+        description: "Was bauen?"
+        type: choice
+        options: [beide, windows, mac]
+        default: beide
 
 permissions:
   contents: write        # nötig, um das Ergebnis an einen Release zu hängen
@@ -37,6 +42,7 @@ env:
 
 jobs:
   windows:
+    if: inputs.plattform != 'mac'
     runs-on: windows-latest
 
     steps:
@@ -230,3 +236,150 @@ jobs:
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           files: Wimmich_${{ steps.version.outputs.version }}_Windows.zip
+
+  # Nur Apple-Prozessoren (Entscheidung vom 29.12.2026).
+  mac:
+    if: inputs.plattform != 'windows'
+    runs-on: macos-15
+    outputs:
+      signiert: ${{ steps.signatur.outputs.signiert }}
+      paket: ${{ steps.packen.outputs.paket }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Abhängigkeiten installieren
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          if [ "${{ inputs.mit_opencv }}" = "true" ]; then
+            pip install "opencv-python>=4.9,<5"
+          fi
+          pip install pyinstaller==6.22.0
+          pip list
+
+      - name: exiftool holen
+        run: |
+          set -euo pipefail
+          # Für den Mac ist das Quellarchiv richtig: reines Perl, und
+          # /usr/bin/perl gehört zu macOS.
+          v="$EXIFTOOL_VERSION"
+          mkdir -p build/exiftool
+          curl -L --fail --retry 3 --retry-delay 5 -o build/exiftool.tar.gz \
+            "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-${v}.tar.gz/download"
+          tar -xzf build/exiftool.tar.gz -C build
+          cp -R "build/Image-ExifTool-${v}/exiftool" "build/Image-ExifTool-${v}/lib" \
+                "build/Image-ExifTool-${v}/README" build/exiftool/
+          test "$(/usr/bin/perl build/exiftool/exiftool -ver)" = "$v"
+
+      - name: Symbol
+        run: |
+          python werkzeug/mac_symbol.py build/Wimmich.iconset
+          iconutil -c icns build/Wimmich.iconset -o build/Wimmich.icns
+
+      - name: Bauen
+        run: |
+          set -euo pipefail
+          pyinstaller --noconfirm --clean --onedir --windowed \
+            --name Wimmich \
+            --icon build/Wimmich.icns \
+            --target-arch arm64 \
+            --osx-bundle-identifier io.github.krichel89.wimmich \
+            --add-data "build/exiftool:exiftool" \
+            --add-data "LICENSE:." \
+            --collect-all rawpy \
+            --hidden-import truststore \
+            --exclude-module tkinter \
+            --exclude-module matplotlib \
+            --exclude-module pytest \
+            --exclude-module IPython \
+            main.py
+          v=$(python -c "import wimmich; print(wimmich.__version__)")
+          python werkzeug/mac_info.py dist/Wimmich.app/Contents/Info.plist "$v"
+          find dist/Wimmich.app -path '*exiftool/exiftool' -type f -exec chmod 755 {} +
+          # Die geänderte Info.plist macht PyInstallers Behelfssignatur
+          # ungültig, und ohne gültige startet auf arm64 nichts.
+          codesign --force --deep --sign - dist/Wimmich.app
+          du -sh dist/Wimmich.app
+
+      - name: Signieren und beglaubigen
+        id: signatur
+        # Nur dieser Schritt bekommt die Geheimnisse zu sehen, nicht pip.
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+        run: |
+          if [ -z "$MACOS_CERT_P12" ]; then
+            echo "::warning::Keine Signatur-Geheimnisse hinterlegt, das Paket bleibt unsigniert."
+            echo "signiert=nein" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          werkzeug/mac_signieren.sh dist/Wimmich.app
+          echo "signiert=ja" >> "$GITHUB_OUTPUT"
+
+      - name: Fertiges Programm prüfen
+        run: |
+          set -euo pipefail
+          # NACH der Signatur: erst die Hardened Runtime zeigt, ob sich
+          # alle Bibliotheken noch laden lassen.
+          programm=dist/Wimmich.app/Contents/MacOS/Wimmich
+          lipo -archs "$programm"
+          "$programm" --selbsttest
+          # Und einmal richtig: startet das Fenster und bleibt es stehen?
+          open dist/Wimmich.app
+          sleep 20
+          screencapture -x build/start.png || true
+          pgrep -x Wimmich
+          cat "$HOME/Library/Application Support/Wimmich/"*.log 2>/dev/null || true
+          pkill -x Wimmich
+
+      - name: Zusammenpacken
+        id: packen
+        run: |
+          v=$(python -c "import wimmich; print(wimmich.__version__)")
+          zusatz=""
+          [ "${{ steps.signatur.outputs.signiert }}" = "ja" ] || zusatz="_unsigniert"
+          paket="Wimmich_${v}_Mac${zusatz}.zip"
+          ditto -c -k --keepParent dist/Wimmich.app "$paket"
+          ls -lh "$paket"
+          echo "paket=$paket" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wimmich_Mac
+          path: ${{ steps.packen.outputs.paket }}
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Wimmich_Mac_Startbild
+          path: build/start.png
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Eigener Job NACH Windows, damit nicht zwei Jobs gleichzeitig denselben
+  # Release anlegen. Windows wartet dafür nicht auf Apples Beglaubigung.
+  mac_anhaengen:
+    needs: [windows, mac]
+    if: >-
+      !cancelled() && needs.mac.result == 'success'
+      && needs.mac.outputs.signiert == 'ja'
+      && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Wimmich_Mac
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          files: ${{ needs.mac.outputs.paket }}

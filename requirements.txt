@@ -6,6 +6,8 @@ PyQt6>=6.6,<7
 Pillow>=10.0,<12
 rawpy>=0.19,<0.26
 numpy>=1.24,<3
+# Nur Mac: HTTPS-Zertifikate aus dem Schlüsselbund (siehe plattform.py)
+truststore>=0.10,<0.11; sys_platform == "darwin"
 
 # Optional: verbessert das Füllen von Rissen (Telea-Verfahren).
 # Ohne OpenCV läuft alles weiter, nur die Rissreparatur ist einfacher.

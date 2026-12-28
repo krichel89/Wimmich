@@ -1,4 +1,4 @@
-# Wimmich 0.4.5
+# Wimmich 0.4.6
 
 Lokale Fotoverwaltung als Picasa-Ersatz. Etappe 1: Ordnerbaum, Rasteransicht,
 Vollbild, Bewertungen, Suche über den Index, RAW+JPG als Stapel.
@@ -38,6 +38,37 @@ GPL v3.
 
 **0.3.14:** Metadaten und Vorschauen deutlich schneller, Filterleiste
 mit Sternen und Farben, Diagnosefenster.
+
+## Mac-Fassung (0.4.6)
+
+Seit 0.4.6 baut die GitHub-Action auch `Wimmich_<version>_Mac.zip`: nur
+für Apple-Prozessoren, ab macOS 14 (Untergrenze der PyQt6-Pakete).
+
+**Signatur.** Der Bau signiert und lässt bei Apple beglaubigen, sobald im
+Repository dieselben sechs Geheimnisse stehen wie bei Cammello:
+`MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`,
+`MACOS_NOTARY_APPLE_ID`, `MACOS_NOTARY_PASSWORD`, `MACOS_NOTARY_TEAM_ID`.
+Ohne sie heißt das Paket `…_Mac_unsigniert.zip` und kommt an keinen
+Release.
+
+**Was auf dem Mac anders ist** (alles in `wimmich/plattform.py`):
+
+- Statt Strg gilt ⌘. Für die F-Tasten, die dort hinter fn liegen, gibt es
+  Zweitwege: ⌘R neu einlesen, ⌘⇧R Immich abgleichen, ⌘⇧D Diashow, ⌘?
+  Tastenhilfe.
+- HTTPS prüft gegen den Schlüsselbund. Python bringt auf dem Mac keine
+  Stammzertifikate mit.
+- Die Mediathek der Fotos-App und Lightroom-Vorschauordner bleiben beim
+  Einlesen draußen.
+- exiftool ist die Perl-Fassung und läuft mit dem Perl von macOS.
+
+**Auf allen Systemen neu:** Die `._BILD.JPG`-Dateien, die ein Mac auf
+Speicherkarten hinterlässt, werden übergangen. Dateinamen mit
+Umlauten stehen einheitlich im Index. Ist noch kein Ordner eingerichtet,
+hängt Wimmich nicht mehr, wenn man in „Alle Fotos" eine Pfeiltaste drückt.
+
+`Wimmich --selbsttest` prüft ein gebautes Paket: exiftool, JPEG-Modul,
+RAW und HTTPS.
 
 ## Lizenz
 
@@ -81,7 +112,7 @@ Lightroom-Konvention. Die RAW-Datei selbst wird nie angefasst.
 ## Lokal bauen
 
 `bauen.ps1` macht auf dem eigenen Rechner dasselbe wie die
-GitHub-Action: Abhängigkeiten holen, exiftool 13.59 beilegen, mit
+GitHub-Action: Abhängigkeiten holen, exiftool 13.71 beilegen, mit
 PyInstaller als `--onedir` packen, das Ergebnis prüfen und
 `Wimmich_<version>_Windows.zip` schreiben.
 

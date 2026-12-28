@@ -37,6 +37,7 @@ from .db import Database
 from .exif import ExifTool, ExifToolError, read_fast
 from .immich import ImmichError
 from .models import PhotoDelegate, PhotoModel
+from .plattform import IST_MAC, ordner_uebergehen, tasten
 from .previews import PreviewLoader
 from .canvas import CanvasView, NONE as TOOL_NONE, PIPETTE
 from .edit_panel import EditPanel
@@ -609,7 +610,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
 
         self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
         self.zoom_slider.setFixedWidth(140)
-        self.zoom_slider.setToolTip("Vergrößerung (Strg + / Strg −)")
+        self.zoom_slider.setToolTip(tasten("Vergrößerung (Strg + / Strg −)"))
         # In Promille gerechnet: QSlider kann nur ganze Zahlen, und
         # 50…200 % in Prozentschritten waere zu grob zum Feinstellen.
         self.zoom_slider.setRange(int(self.canvas.MIN_ZOOM * 1000),
@@ -684,26 +685,27 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         Handgriffe, die im Alltag ständig vorkommen.
         """
         scan_action = QAction("Neu einlesen", self)
-        scan_action.setShortcut(QKeySequence("Shift+F5"))
+        scan_action.setShortcuts(_kuerzel("Shift+F5", "Ctrl+R"))
         scan_action.triggered.connect(self._rescan)
 
         immich_action = QAction("Immich abgleichen", self)
-        immich_action.setShortcut(QKeySequence("F6"))
+        immich_action.setShortcuts(_kuerzel("F6", "Ctrl+Shift+R"))
         immich_action.triggered.connect(self._start_sync)
 
         self.loupe_action = QAction("Lupe / Raster", self)
-        self.loupe_action.setShortcut(QKeySequence("E"))
+        self.loupe_action.setShortcuts(_kuerzel("E"))
         self.loupe_action.triggered.connect(self._toggle_loupe)
 
         diag_action = QAction("Diagnose …", self)
         diag_action.triggered.connect(self._show_diagnose)
 
         keys_action = QAction("Tastenkürzel", self)
-        keys_action.setShortcut(QKeySequence("F1"))
+        keys_action.setShortcuts(_kuerzel("F1", "Ctrl+?"))
         keys_action.triggered.connect(self._show_keys)
 
         settings_action = QAction("Einstellungen …", self)
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
+        settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
         settings_action.triggered.connect(self._open_settings)
 
         # Der Leerhinweis verweist seit jeher auf „Ordner hinzufügen" -
@@ -723,14 +725,15 @@ class MainWindow(ServerbilderMixin, QMainWindow):
 
         beenden_action = QAction("Beenden", self)
         beenden_action.setShortcut(QKeySequence("Ctrl+Q"))
+        beenden_action.setMenuRole(QAction.MenuRole.QuitRole)
         beenden_action.triggered.connect(self.close)
 
         vollbild_action = QAction("Vollbild", self)
-        vollbild_action.setShortcut(QKeySequence("F"))
+        vollbild_action.setShortcuts(_kuerzel("F"))
         vollbild_action.triggered.connect(self._toggle_fullscreen)
 
         leisten_action = QAction("Leisten ausblenden", self)
-        leisten_action.setShortcut(QKeySequence("Tab"))
+        leisten_action.setShortcuts(_kuerzel("Tab"))
         leisten_action.triggered.connect(
             lambda: self._vollbild_an
             or self._set_chrome(not self._chrome_visible))
@@ -741,6 +744,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         baum_zu.triggered.connect(self._collapse_all_folders)
 
         ueber_action = QAction("Über Wimmich", self)
+        ueber_action.setMenuRole(QAction.MenuRole.AboutRole)
         ueber_action.triggered.connect(self._show_about)
 
         leiste = self.menuBar()
@@ -781,7 +785,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.addAction(self.panel_action)
 
         self.diashow_action = QAction("Diashow", self)
-        self.diashow_action.setShortcut("F5")
+        self.diashow_action.setShortcuts(_kuerzel("F5", "Ctrl+Shift+D"))
         self.diashow_action.triggered.connect(self._diashow_umschalten)
         menu_ansicht.addAction(self.diashow_action)
         self.addAction(self.diashow_action)
@@ -1070,7 +1074,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         try:
             entries = sorted(
                 (p for p in Path(path).iterdir()
-                 if p.is_dir() and not p.name.startswith(".")),
+                 if p.is_dir() and not ordner_uebergehen(p.name)),
                 key=lambda p: p.name.lower(),
             )
         except OSError:
@@ -1510,7 +1514,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._reload_folder_tree()
         self._apply_watch_settings()
         self.statusBar().showMessage(
-            f"Wieder aufgenommen: {Path(folder).name} — Umschalt+F5 liest ihn ein", 6000)
+            tasten(f"Wieder aufgenommen: {Path(folder).name} — "
+                   "Umschalt+F5 liest ihn ein"), 6000)
 
     # -- Ordner anlegen und verschieben --------------------------------
 
@@ -2275,7 +2280,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
     def _build_grid_menu(self, count: int) -> QMenu:
         menu = QMenu(self)
         menu.addAction("In der Lupe öffnen …\tE", self._loupe_from_selection)
-        menu.addAction(f"{count} Aufnahme(n) exportieren …\tStrg+Umsch+E",
+        menu.addAction(tasten(f"{count} Aufnahme(n) exportieren …\tStrg+Umsch+E"),
                        self._export_auswahl)
         menu.addAction(f"In vorläufige Sammlung übernehmen ({count})\tS",
                        self._sammlung_von_auswahl)
@@ -2304,7 +2309,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             pixmap.fill(QColor(marks.LABEL_COLORS[i]))
             action.setIcon(QIcon(pixmap))
         colours.addSeparator()
-        colours.addAction("keine Farbe\tStrg+0",
+        colours.addAction(tasten("keine Farbe\tStrg+0"),
                           lambda: self._label_selection(None))
         return menu
 
@@ -2799,7 +2804,10 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         sortiert niemand, sie waere dort nur Rand ueber dem Bild.
         """
         self._chrome_visible = visible
-        self.menuBar().setVisible(visible)
+        # Auf dem Mac sitzt die Menüleiste oben am Bildschirm, nicht im
+        # Fenster; das Vollbild blendet sie von selbst aus.
+        if not self.menuBar().isNativeMenuBar():
+            self.menuBar().setVisible(visible)
         self._filterleiste_zeigen()
         # Die GANZE linke Spalte, nicht nur der Baum: das Suchfeld stand
         # sonst mit Tab weiter da (0.3.45).
@@ -4027,7 +4035,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                     break
                 paths.append(ordner)
                 unter[:] = sorted(
-                    u for u in unter if not u.startswith(".")
+                    u for u in unter if not ordner_uebergehen(u)
                     and not self.config.is_excluded(os.path.join(ordner, u)))
         if paths:
             self._watcher.addPaths(paths)
@@ -4091,7 +4099,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         gesamt, offen = self.db.counts()
         zeile("Bilder im Index", f"{gesamt}")
         zeile("ohne Metadaten", f"{offen}",
-              "Umschalt+F5 lässt den Rest nachlaufen" if offen else "")
+              tasten("Umschalt+F5 lässt den Rest nachlaufen") if offen else "")
 
         # Stand der Kacheln in der laufenden Ansicht - das ist die Frage,
         # um die es geht: erscheinen Vorschauen oder nicht?
@@ -4226,7 +4234,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("Tastenkürzel")
         box.setTextFormat(Qt.TextFormat.RichText)
-        box.setText(KEY_HELP.format(version=__version__))
+        box.setText(tasten(KEY_HELP).format(
+            version=__version__, mac=KEY_HELP_MAC if IST_MAC else ""))
         box.exec()
 
     def _clear_cache(self) -> None:
@@ -4234,6 +4243,18 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.model.set_rows([])
         self._refresh_view()
         self.statusBar().showMessage(f"{removed} Vorschaubilder gelöscht", 4000)
+
+    def changeEvent(self, event) -> None:
+        """Vollbild verlassen, ohne dass Wimmich gefragt wurde.
+
+        Auf dem Mac geht das über den grünen Knopf oder das Menü. Ohne
+        das hier stünde danach ein Fenster ohne Leisten da.
+        """
+        super().changeEvent(event)
+        if (IST_MAC and event.type() == QEvent.Type.WindowStateChange
+                and event.oldState() & Qt.WindowState.WindowFullScreen
+                and not self.isFullScreen() and self._vollbild_an):
+            QTimer.singleShot(0, self._vollbild_schliessen)
 
     def closeEvent(self, event) -> None:
         if self._verschiebe_thread is not None:
@@ -4291,6 +4312,21 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         super().closeEvent(event)
 
 
+def _kuerzel(taste: str, mac_zusatz: str = "") -> list[QKeySequence]:
+    """Tastenkürzel einer Menüaktion.
+
+    Tasten ohne Zusatztaste (E, F, Tab) bekommt auf dem Mac nur
+    _handle_key: die Menüleiste gilt dort für ALLE Fenster und nähme sie
+    sonst den Eingabefeldern weg. Dafür gibt es zu den F-Tasten, die auf
+    Mac-Tastaturen hinter fn liegen, einen zweiten Weg.
+    """
+    if not IST_MAC:
+        return [QKeySequence(taste)]
+    if taste in ("E", "F", "Tab"):
+        return []
+    return [QKeySequence(t) for t in (mac_zusatz, taste) if t]
+
+
 def _has_subfolders(path: Path) -> bool:
     """Schneller Blick, ob ein Ordner echte Unterordner hat - fuer den
     Aufklapppfeil im Baum: der soll nur erscheinen, wenn es etwas zum
@@ -4306,7 +4342,7 @@ def _has_subfolders(path: Path) -> bool:
             for entry in it:
                 if time.monotonic() > ende:
                     return True
-                if entry.is_dir() and not entry.name.startswith("."):
+                if entry.is_dir() and not ordner_uebergehen(entry.name):
                     return True
     except OSError:
         pass
@@ -4475,6 +4511,11 @@ def _dateigroesse(bytes_: int) -> str:
     return f"{bytes_ / 1024:.0f} KB"
 
 
+# Auf Mac-Tastaturen liegen die F-Tasten hinter fn.
+KEY_HELP_MAC = """<tr><td>⌘R / ⌘⇧R</td><td>wie ⇧F5 / F6</td></tr>
+<tr><td>⌘⇧D</td><td>wie F5 (Diashow)</td></tr>
+"""
+
 KEY_HELP = """<b>Belegung wie in Cammello</b><table cellpadding="3">
 <tr><td>← →</td><td>blättern</td></tr>
 <tr><td>↑ ↓</td><td>eine Rasterzeile (in der Lupe ein Bild)</td></tr>
@@ -4514,6 +4555,6 @@ Bild ↑/↓ blättert. Esc schließt</td></tr>
 <tr><td>Strg+F</td><td>in die Suchleiste; Enter führt zurück</td></tr>
 <tr><td>Umschalt+F5 / F6</td><td>neu einlesen / Immich abgleichen</td></tr>
 <tr><td>Strg+,</td><td>Einstellungen</td></tr>
-</table>
+{mac}</table>
 <p style="color:#8e8e9c">Wimmich {version} — freie Software unter der
 GNU GPL v3 oder später. Ohne jede Gewährleistung.</p>"""
