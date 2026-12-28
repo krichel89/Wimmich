@@ -10,6 +10,7 @@ Die Tastenbelegung ist die von Cammello - siehe _handle_key().
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 from PyQt6.QtCore import (
@@ -297,6 +298,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         # Vorgabe aus der Konfiguration.
         self._filterleiste_zeigen()
         self.loader.ready.connect(self._image_arrived)
+        self.loader.failed.connect(self._image_failed)
         self._melde("Ordner werden gelesen …")
         self._reload_folder_tree()
         self._update_status()
@@ -445,6 +447,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._diashow_timer.timeout.connect(self._diashow_schritt)
 
         self._masse_berichtigt_zahl = 0
+        self._masse_offen: dict[str, tuple[int, int]] = {}
         self._masse_speichern = QTimer(self)
         self._masse_speichern.setSingleShot(True)
         self._masse_speichern.setInterval(1500)
@@ -473,6 +476,18 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.canvas.zoom_changed.connect(lambda _f: self._update_overlay())
         self.canvas.zoom_changed.connect(self._zoom_anzeigen)
         self.canvas.fullscreen_requested.connect(self._toggle_fullscreen)
+        self.canvas.vollbild_schliessen.connect(self._vollbild_schliessen)
+        self.canvas.blaettern.connect(self._step_loupe)
+        self._vollbild_an = False
+        self._direkt_gezeigt = False
+        self._vollbild_aus_raster = False
+        self._fenster_vorher = Qt.WindowState.WindowNoState
+        self._ansicht_nachholen = False
+        # Sterne und Farbe erscheinen im Vollbild nur kurz nach dem Setzen
+        self._overlay_kurz = QTimer(self)
+        self._overlay_kurz.setSingleShot(True)
+        self._overlay_kurz.setInterval(1500)
+        self._overlay_kurz.timeout.connect(self._overlay_weg)
         self.canvas.clicked.connect(self._canvas_click)
         self.canvas.stroke_started.connect(self._stroke_start)
         self.canvas.stroke_moved.connect(self._stroke_move)
@@ -717,7 +732,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         leisten_action = QAction("Leisten ausblenden", self)
         leisten_action.setShortcut(QKeySequence("Tab"))
         leisten_action.triggered.connect(
-            lambda: self._set_chrome(not self._chrome_visible))
+            lambda: self._vollbild_an
+            or self._set_chrome(not self._chrome_visible))
 
         baum_auf = QAction("Ordnerbaum ganz aufklappen", self)
         baum_auf.triggered.connect(self._expand_all_folders)
@@ -2003,6 +2019,11 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         return self.filters.label_texts()
 
     def _refresh_view(self) -> None:
+        if self._vollbild_an:
+            # Fertiges Einlesen oder ein Abgleich im Hintergrund darf
+            # niemanden aus dem Vollbild werfen - das kommt danach.
+            self._ansicht_nachholen = True
+            return
         query = self.search_box.text().strip()
         common = dict(
             min_rating=self._current_min_rating(),
@@ -2416,6 +2437,10 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self._loupe_from_selection()
 
     def _show_grid(self) -> None:
+        if self._vollbild_an:
+            self._vollbild_aus_raster = True
+            self._vollbild_schliessen()
+            return
         self._crop_knopf_setzen(False)
         self._remote_wartet = ""
         self._vorschau_signale.gewuenscht = ""
@@ -2542,6 +2567,9 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._want_full = False
         self._show_before = False
         self._stroke = []
+        self._direkt_gezeigt = False
+        self.canvas.original_kommt = False
+        self.canvas.set_lade_hinweis("")
 
         self._stack_edits = EditStack.from_json(
             self.db.load_edits(self._loupe_path))
@@ -2560,6 +2588,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self._loupe_small = None
             self.canvas.clear_image()
             self.statusBar().showMessage("Wird geladen …")
+            if self._vollbild_an:
+                self.canvas.set_lade_hinweis("Lädt …")
         self._prefetch_neighbours()
         self.loupe_title.setText(
             f'<b>{_html_escape(item["filename"])}</b>'
@@ -2579,10 +2609,30 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                 paths.append(other.get("thumb_path") or other["path"])
         self.loader.prefetch(paths, "screen")
 
+    def _image_failed(self, path: str, level: str) -> None:
+        if path != self._loupe_path:
+            return
+        if level == "full":
+            self._want_full = False
+        self.canvas.set_lade_hinweis(
+            "Bild lässt sich nicht lesen" if self._vollbild_an else "")
+
     def _image_arrived(self, path: str, level: str, image) -> None:
         if path != self._loupe_path or not self.in_loupe:
             return
-        self._set_source(qimage_to_array(image))
+        self.canvas.set_lade_hinweis("")
+        if level == "full":
+            self._want_full = False
+        if self._vollbild_an and level == "full" and not self._stack_edits:
+            # Ohne Bearbeitung geradewegs anzeigen: der Umweg über das
+            # Rechenfeld kostet bei großen Bildern eine spürbare Pause.
+            self._direkt_gezeigt = True
+            self.canvas.set_image(image, keep_view=True)
+            return
+        if (self._loupe_source is None
+                or self._loupe_source.shape[:2]
+                != (image.height(), image.width())):
+            self._set_source(qimage_to_array(image))
         self._render_loupe(keep_view=(level == "full"))
 
     def _render_loupe(self, keep_view: bool = False, fast: bool = False) -> None:
@@ -2592,6 +2642,11 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         Ziehen am Regler der Unterschied zwischen rund 45 ms und knapp
         einer Sekunde. Die scharfe Fassung zieht _render_sharp nach.
         """
+        if self._direkt_gezeigt:
+            # Zum Rechnen liegt nur die Bildschirmfassung bereit: vor
+            # einer Bearbeitung im Vollbild wieder einpassen.
+            self._direkt_gezeigt = False
+            self.canvas.fit()
         source = self._loupe_small if fast else self._sharp_source()
         if source is None:
             return
@@ -2656,13 +2711,20 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._loupe_small = downscale(array, PREVIEW_EDGE)
 
     def _need_full(self) -> None:
-        if self._want_full or not self._loupe_path:
+        if not self._loupe_path:
             return
+        self.canvas.original_kommt = True
+        if self._want_full:
+            return          # ist schon unterwegs
         self._want_full = True
         image = self.loader.request(self._loupe_path, "full")
         if image is not None:
-            self._set_source(qimage_to_array(image))
-            self._render_loupe(keep_view=True)
+            # Erst nach dem laufenden Klick, sonst wäre noch gar nicht
+            # auf Originalgröße gestellt.
+            QTimer.singleShot(0, lambda p=self._loupe_path, b=image:
+                              self._image_arrived(p, "full", b))
+        elif self._vollbild_an:
+            self.canvas.set_lade_hinweis("Große Fassung lädt …")
 
     def _step_loupe(self, delta: int) -> None:
         # Von Hand geblaettert heisst: die Diashow ist nicht mehr gewollt
@@ -2716,7 +2778,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                 else "Ziffern = Farben")
         parts.append(f'<span style="color:#777">[M] {mode}</span>')
         self.canvas.set_overlay("&nbsp;&nbsp;".join(parts))
-        self.canvas.show_overlay(True)
+        self.canvas.show_overlay(
+            not self._vollbild_an or self._overlay_kurz.isActive())
 
         if self._info_visible:
             self.canvas.set_info_overlay(_info_html(item))
@@ -2750,15 +2813,107 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._set_chrome(not self._chrome_visible)
 
     def _toggle_fullscreen(self) -> None:
-        if self.isFullScreen():
-            self.showNormal()
-            self._set_chrome(True)
+        if self._vollbild_an:
+            self._vollbild_schliessen()
         else:
-            if not self.in_loupe:
-                self._loupe_from_selection()
-            # Vollbild heißt: nur das Bild
-            self._set_chrome(False)
-            self.showFullScreen()
+            self._vollbild_oeffnen()
+
+    def _vollbild_oeffnen(self) -> bool:
+        """Nur das Bild auf Schwarz, wie im Salon des Commons."""
+        aus_raster = not self.in_loupe
+        if aus_raster:
+            self._loupe_from_selection()
+        if not self.in_loupe:
+            return False
+        # Werkzeuge ablegen, sonst setzte der Klick ins Bild einen Fleck
+        if self._crop_mode:
+            self._toggle_crop_mode(False)
+        self._set_tool(TOOL_NONE)
+        self._vollbild_aus_raster = aus_raster
+        self._fenster_vorher = self.windowState()
+        self._vollbild_an = True
+        self._set_chrome(False)
+        self.canvas.show_overlay(False)
+        self.canvas.set_vollbild(True)
+        self.canvas.fit()
+        self.showFullScreen()
+        self.canvas.setFocus()
+        return True
+
+    def _vollbild_schliessen(self) -> None:
+        """Dorthin zurück, wo das Vollbild aufgerufen wurde."""
+        if not self._vollbild_an:
+            return
+        self._diashow_timer.stop()
+        self._overlay_kurz.stop()
+        self._vollbild_an = False
+        self.canvas.set_vollbild(False)
+        # Ein maximiertes Fenster wieder maximiert, nicht klein
+        self.setWindowState(self._fenster_vorher
+                            & ~Qt.WindowState.WindowFullScreen)
+        self._set_chrome(True)
+        self._want_full = False
+        self.canvas.fit()
+        if self._ansicht_nachholen:
+            self._ansicht_nachholen = False
+            pfad = self._loupe_path
+            self._save_edits()
+            zurueck_in_lupe = not self._vollbild_aus_raster
+            self._refresh_view()
+            zeile = self._zeile_mit_pfad(pfad) if pfad else -1
+            if zeile >= 0:
+                if zurueck_in_lupe:
+                    self._show_loupe(zeile)
+                else:
+                    self._go_to(zeile)
+        elif self._vollbild_aus_raster:
+            self._save_edits()
+            self._show_grid()
+        else:
+            self._update_overlay()
+
+    def _overlay_weg(self) -> None:
+        if self._vollbild_an:
+            self.canvas.show_overlay(False)
+
+    def _taste_im_vollbild(self, key, ctrl: bool, shift: bool) -> bool | None:
+        """Tasten des Vollbilds. None: die übliche Belegung gilt weiter.
+
+        Eingepasst blättern die Pfeile. In Originalgröße verschieben sie
+        den Ausschnitt wie im Salon (mit Umschalt in großen Schritten);
+        Bild auf und Bild ab blättern immer.
+        """
+        K = Qt.Key
+        if key in (K.Key_Escape, K.Key_F):
+            self._vollbild_schliessen()
+            return True
+        if key in (K.Key_PageUp, K.Key_PageDown):
+            self._step_loupe(1 if key == K.Key_PageDown else -1)
+            return True
+        if not self.canvas.is_fit:
+            weite = 0.8 if shift else 0.15
+            wege = {K.Key_Left: (-weite, 0), K.Key_Right: (weite, 0),
+                    K.Key_Up: (0, -weite), K.Key_Down: (0, weite)}
+            if key in wege:
+                self.canvas.schieben(*wege[key])
+                return True
+        gross = key in (K.Key_Plus, K.Key_Equal)
+        if (key in (K.Key_Return, K.Key_Enter)
+                or (not ctrl and (gross or key == K.Key_Minus))):
+            wechseln = (key in (K.Key_Return, K.Key_Enter)
+                        or gross == self.canvas.is_fit)
+            if wechseln:
+                if self.canvas.is_fit:
+                    self._need_full()
+                self.canvas.toggle_zoom()
+            return True
+        # Werkzeuge und Leisten gibt es hier nicht
+        if key in (K.Key_Tab, K.Key_Backtab) or (
+                not ctrl and key in (K.Key_C, K.Key_W, K.Key_E)):
+            return True
+        if key == K.Key_M or K.Key_0 <= key <= K.Key_9 or key == K.Key_X:
+            self._overlay_kurz.start()
+        return None
 
     # -- Diashow -------------------------------------------------------
 
@@ -2774,15 +2929,11 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         Losgelaufen wird bei dem Bild, das gerade dran ist - in der Lupe
         das gezeigte, im Raster das ausgewaehlte, sonst das erste.
         """
-        if not self.in_loupe:
-            self._loupe_from_selection()
-        if not self.in_loupe:
+        self._diashow_vollbild_vorher = self._vollbild_an
+        if not self._vollbild_an and not self._vollbild_oeffnen():
             self.statusBar().showMessage(
                 "Für die Diashow wird mindestens ein Bild gebraucht.", 4000)
             return
-        self._diashow_vollbild_vorher = self.isFullScreen()
-        self._set_chrome(False)
-        self.showFullScreen()
         takt = max(1, int(self.config["diashow_sekunden"]))
         self._diashow_timer.start(takt * 1000)
         self.statusBar().showMessage(
@@ -2795,8 +2946,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         # Das Vollbild nur zuruecknehmen, wenn die Diashow es angemacht
         # hat - sonst risse sie einen laufenden Vollbildmodus mit.
         if not getattr(self, "_diashow_vollbild_vorher", False):
-            self.showNormal()
-            self._set_chrome(True)
+            self._vollbild_schliessen()
         self.statusBar().showMessage("Diashow beendet.", 3000)
 
     _diashow_eigener_schritt = False
@@ -2924,10 +3074,11 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if not pfad:
             return
         try:
-            self.db.masse_berichtigen(pfad, breite, hoehe)
-            self._masse_berichtigt_zahl = getattr(
-                self, "_masse_berichtigt_zahl", 0) + 1
-            self._masse_speichern.start()
+            # Nur VORMERKEN. Schriebe schon das hier, bliebe die Datenbank
+            # bis zum Festschreiben gesperrt, und das Einlesen wartete.
+            self._masse_offen[pfad] = (breite, hoehe)
+            if not self._masse_speichern.isActive():
+                self._masse_speichern.start()
         except Exception:
             crashlog.protokolliere("Bildmaße berichtigen")
 
@@ -2995,10 +3146,12 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         vielen falschen Eintraegen waere das ein Schreibvorgang je
         Kachel.
         """
-        anzahl = getattr(self, "_masse_berichtigt_zahl", 0)
+        offen, self._masse_offen = self._masse_offen, {}
+        anzahl = len(offen)
         if not anzahl:
             return
-        self._masse_berichtigt_zahl = 0
+        for pfad, (breite, hoehe) in offen.items():
+            self.db.masse_berichtigen(pfad, breite, hoehe)
         self.db.commit()
         self.statusBar().showMessage(
             f"{anzahl} Bildgröße(n) richtiggestellt (Hochformat war quer "
@@ -3186,7 +3339,40 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._save_delay.start()
 
     def _rotate_quarter(self, richtung: int) -> None:
-        self.panel.set_quarters(self.panel.quarters() + int(richtung))
+        """Tasten R (rechts) und L (links): 90 Grad weiterdrehen.
+
+        Gedreht wird wie alles andere als Bearbeitungsschritt, die Datei
+        bleibt unberührt. In der Lupe das gezeigte Bild, im Raster alle
+        ausgewählten.
+        """
+        richtung = 1 if richtung > 0 else -1
+        if self.in_loupe:
+            if self._remote_aktiv():
+                self.statusBar().showMessage(
+                    "Nur auf dem Server: Drehen braucht eine lokale Datei — "
+                    "erst herunterladen (Rechtsklick)", 6000)
+                return
+            self._stack_edits.zuschnitt_drehen(richtung)
+            self.panel.set_quarters(self.panel.quarters() + richtung)
+            return
+
+        gedreht = uebergangen = 0
+        for row in self._current_rows():
+            item = self.model.row_data(row) or {}
+            pfad = item.get("thumb_path") or item.get("path")
+            if not pfad or item.get("_remote") or item.get("_person"):
+                uebergangen += 1
+                continue
+            schritte = EditStack.from_json(self.db.load_edits(pfad))
+            schritte.vierteldrehung(richtung)
+            self.db.save_edits(pfad, schritte.to_json())
+            gedreht += 1
+        if gedreht:
+            self.model.set_edited(self.db.edited_steps())
+        text = f"{gedreht} Aufnahme(n) nach {'rechts' if richtung > 0 else 'links'} gedreht"
+        if uebergangen:
+            text += f", {uebergangen} ohne lokale Datei übergangen"
+        self.statusBar().showMessage(text, 4000)
 
     def _fade_changed(self, strength: float, neutralise: bool) -> None:
         self._stack_edits.remove_kind(FADED)
@@ -3234,7 +3420,12 @@ class MainWindow(ServerbilderMixin, QMainWindow):
     def _save_edits(self) -> None:
         if not self._loupe_path:
             return
-        self.db.save_edits(self._loupe_path, self._stack_edits.to_json())
+        neu = self._stack_edits.to_json()
+        # Beim Blättern kommt das für JEDES Bild. Ohne Änderung nicht
+        # schreiben, sonst wartet jeder Pfeildruck auf Scanner oder Abgleich.
+        if neu == (self.db.load_edits(self._loupe_path) or "[]"):
+            return
+        self.db.save_edits(self._loupe_path, neu)
         self.model.set_edited(self.db.edited_steps())
 
     def _export_auswahl(self) -> None:
@@ -3420,6 +3611,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
           Strg +/-    Zoom stufenweise
           +/-         Belichtung
           W           Pipette
+          R / L       90 Grad nach rechts / links drehen
           C           Zuschnitt an/aus; darin 1-6, Enter, Esc, Shift+C
           F           Vollbild
           I           Bildangaben
@@ -3441,6 +3633,11 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self._diashow_beenden()
             return True
 
+        if self._vollbild_an:
+            ergebnis = self._taste_im_vollbild(key, ctrl, shift)
+            if ergebnis is not None:
+                return ergebnis
+
         # Zuschnitt-Modus schluckt die Tasten, die er braucht
         if self._crop_mode and self.in_loupe:
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -3461,9 +3658,9 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             if self.in_loupe:
                 self._toggle_crop_mode()
             return True
-        if key == Qt.Key.Key_R and not ctrl:
-            if self.in_loupe:
-                self._rotate_quarter(-1 if shift else 1)
+        if key in (Qt.Key.Key_R, Qt.Key.Key_L) and not ctrl:
+            links = key == Qt.Key.Key_L or shift
+            self._rotate_quarter(-1 if links else 1)
             return True
         if key == Qt.Key.Key_W and not ctrl:
             if self.in_loupe:
@@ -3584,10 +3781,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self._toggle_chrome()
             return True
         if key == Qt.Key.Key_Escape:
-            if self.isFullScreen():
-                self.showNormal()
-                self._set_chrome(True)
-            elif not self._chrome_visible:
+            if not self._chrome_visible:
                 self._set_chrome(True)
             elif self.in_loupe and not self.canvas.is_fit:
                 self.canvas.fit()
@@ -4062,6 +4256,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._sync_timer.stop()
         self._diashow_timer.stop()
         self._watch_delay.stop()
+        self._masse_speichern.stop()
+        self._masse_sichern()
         if self._sync_worker is not None:
             self._sync_worker.cancel()
         # Ein laufender Stapel-Export muss enden, bevor das Fenster
@@ -4099,10 +4295,17 @@ def _has_subfolders(path: Path) -> bool:
     """Schneller Blick, ob ein Ordner echte Unterordner hat - fuer den
     Aufklapppfeil im Baum: der soll nur erscheinen, wenn es etwas zum
     Aufklappen gibt.
+
+    Nach einer Viertelsekunde ist Schluss: in einem Ordner mit
+    zehntausenden Bildern auf einem Netzlaufwerk stünde sonst das Fenster.
+    Dann gibt es den Pfeil auf Verdacht.
     """
+    ende = time.monotonic() + 0.25
     try:
         with os.scandir(path) as it:
             for entry in it:
+                if time.monotonic() > ende:
+                    return True
                 if entry.is_dir() and not entry.name.startswith("."):
                     return True
     except OSError:
@@ -4288,14 +4491,16 @@ KEY_HELP = """<b>Belegung wie in Cammello</b><table cellpadding="3">
 <tr><td>Mausrad</td><td>stufenlos zoomen (Einpassen bzw. 50 % bis 200 %)</td></tr>
 <tr><td>+ / −</td><td>Belichtung</td></tr>
 <tr><td>W</td><td>Pipette (Weißabgleich)</td></tr>
-<tr><td>R</td><td>90° drehen (Umschalt+R andersherum)</td></tr>
+<tr><td>R / L</td><td>90° nach rechts / links drehen, auch im Raster</td></tr>
 <tr><td>C</td><td>Zuschnitt an/aus</td></tr>
 <tr><td>&nbsp;&nbsp;darin 1–6</td><td>frei, 3:2, 4:3, 1:1, 16:9, 5:4<br>
 gleiche Ziffer nochmal: hoch ⇄ quer</td></tr>
 <tr><td>&nbsp;&nbsp;Enter / Esc</td><td>übernehmen / abbrechen</td></tr>
 <tr><td>&nbsp;&nbsp;Shift+C</td><td>Zuschnitt aufheben</td></tr>
 <tr><td>B</td><td>Vorher / Nachher</td></tr>
-<tr><td>F</td><td>Vollbild — nur das Bild</td></tr>
+<tr><td>F</td><td>Vollbild: nur das Bild auf Schwarz. Pfeile blättern,
+Klick oder Enter zeigt die Originalgröße, dort verschieben die Pfeile und
+Bild ↑/↓ blättert. Esc schließt</td></tr>
 <tr><td>Tab</td><td>Leisten und Baum ein/aus</td></tr>
 <tr><td>Strg+E</td><td>Bearbeitungsspalte (✎ in der Lupe)</td></tr>
 <tr><td>Strg+L</td><td>Filterleiste</td></tr>

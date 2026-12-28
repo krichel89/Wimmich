@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -20,6 +22,11 @@ from .marks import clamp_rating
 
 # Pfade gehen als UTF-8 an exiftool - beim Lesen UND beim Schreiben.
 _DATEINAMEN = ["-charset", "filename=utf8"]
+
+# So lange darf ein Aufruf dauern, bevor exiftool als hängend gilt.
+# Großzügig, denn RAW-Dateien von einem Netzlaufwerk brauchen ihre Zeit.
+_GRENZE_GRUND = 60.0
+_GRENZE_JE_ARGUMENT = 3.0
 
 # Tags, die wir in den Index übernehmen.
 _READ_ARGS = [
@@ -219,8 +226,35 @@ def _text(wert) -> str | None:
     return wert or None
 
 
+def _toeten(proc: subprocess.Popen) -> None:
+    """exiftool samt Unterprozessen beenden.
+
+    Die Windows-Fassung ist nur ein Starter, die Arbeit macht ein
+    perl.exe darunter. Stirbt nur der Starter, hält perl die Ausgabe
+    weiter offen, und wer daraus liest, wartet immer noch.
+    """
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10,
+                           creationflags=_CREATE_NO_WINDOW, check=False)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 class ExifToolError(RuntimeError):
     pass
+
+
+class ExifToolZeitgrenze(ExifToolError):
+    """exiftool hing und musste beendet werden."""
 
 
 class ExifTool:
@@ -244,6 +278,8 @@ class ExifTool:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             creationflags=_CREATE_NO_WINDOW,
+            # eigene Prozessgruppe, damit _toeten() alles erwischt
+            start_new_session=sys.platform != "win32",
         )
 
     def stop(self) -> None:
@@ -268,6 +304,10 @@ class ExifTool:
         """
         try:
             return self._execute(args)
+        except ExifToolZeitgrenze:
+            # Nicht wiederholen: es hinge an derselben Datei noch einmal.
+            self._wegwerfen()
+            raise
         except (ExifToolError, OSError, ValueError):
             if not self.executable:
                 raise
@@ -287,8 +327,8 @@ class ExifTool:
             proc, self._proc = self._proc, None
         if proc is None:
             return
+        _toeten(proc)
         try:
-            proc.kill()
             proc.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -315,6 +355,13 @@ class ExifTool:
                                 "(Datei gesperrt, schreibgeschützt oder weg?)")
 
     def _execute(self, args: list[str]) -> str:
+        """Ein Aufruf mit Zeitgrenze.
+
+        readline() wartet ohne Ende. Bleibt exiftool an einer Datei
+        hängen, stand das Einlesen still, ohne Meldung und ohne Ausweg.
+        Nach Ablauf wird der Prozess beendet, readline() kommt zurück,
+        und der Aufruf scheitert wie bei einem Absturz.
+        """
         if not self.executable:
             raise ExifToolError("exiftool nicht gefunden")
         with self._lock:
@@ -324,18 +371,35 @@ class ExifTool:
             if proc is None or proc.stdin is None or proc.stdout is None:
                 raise ExifToolError("exiftool-Prozess nicht verfügbar")
 
-            payload = "\n".join(args) + "\n-execute\n"
-            proc.stdin.write(payload.encode("utf-8"))
-            proc.stdin.flush()
+            abgelaufen = threading.Event()
 
-            chunks: list[bytes] = []
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    raise ExifToolError("exiftool hat den Prozess beendet")
-                if line.strip() == b"{ready}":
-                    break
-                chunks.append(line)
+            def beenden() -> None:
+                abgelaufen.set()
+                _toeten(proc)
+
+            wecker = threading.Timer(
+                _GRENZE_GRUND + _GRENZE_JE_ARGUMENT * len(args), beenden)
+            wecker.daemon = True
+            wecker.start()
+            try:
+                payload = "\n".join(args) + "\n-execute\n"
+                proc.stdin.write(payload.encode("utf-8"))
+                proc.stdin.flush()
+
+                chunks: list[bytes] = []
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        if abgelaufen.is_set():
+                            raise ExifToolZeitgrenze(
+                                "exiftool antwortete nicht mehr und wurde "
+                                "beendet")
+                        raise ExifToolError("exiftool hat den Prozess beendet")
+                    if line.strip() == b"{ready}":
+                        break
+                    chunks.append(line)
+            finally:
+                wecker.cancel()
         return b"".join(chunks).decode("utf-8", errors="replace")
 
     # -- Lesen ---------------------------------------------------------

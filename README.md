@@ -1,4 +1,4 @@
-# Wimmich 0.4.3
+# Wimmich 0.4.5
 
 Lokale Fotoverwaltung als Picasa-Ersatz. Etappe 1: Ordnerbaum, Rasteransicht,
 Vollbild, Bewertungen, Suche über den Index, RAW+JPG als Stapel.
@@ -358,6 +358,43 @@ Typischer Weg: aus mehreren Ordnern zusammentragen, in der Sammlung
 bewerten und aussortieren, danach die Übriggebliebenen in ein Album
 legen oder in einen Ordner verschieben.
 
+## Vollbild wie im Salon des Commons (0.4.5)
+
+F oder Doppelklick in der Lupe zeigt das Bild allein auf Schwarz, nach
+dem Vorbild von `salon.js`:
+
+- **← →** blättern, ebenso die Pfeile **‹ ›** am Rand. Sie, das ✕ und der
+  Mauszeiger verschwinden nach zwei Sekunden Ruhe.
+- **Klick** ins Bild zeigt die Originalgröße an der Klickstelle, noch ein
+  Klick passt wieder ein. Enter, + und − tun dasselbe.
+- In Originalgröße verschieben Maus und Pfeiltasten den Ausschnitt, mit
+  Umschalt in großen Schritten. **Bild ↑ / Bild ↓** blättert auch dann.
+- **R / L** drehen, Sterne, Farben und S gehen wie sonst. Was gesetzt
+  wurde, steht kurz unten rechts.
+- **Esc**, F oder ✕ führen dorthin zurück, wo das Vollbild aufging: ins
+  Raster oder in die Lupe. Ein maximiertes Fenster bleibt maximiert.
+- Endet währenddessen ein Einlesen oder ein Abgleich, bleibt das Bild
+  stehen; die Ansicht wird erst nach dem Schließen erneuert.
+
+„100 %“ meint jetzt überall die Pixel der Datei. Vorher waren es die der
+Vorschau.
+
+## Einlesen ohne Stillstand, Drehen mit R und L (0.4.4)
+
+- **Hänger beim Einlesen:** Der Scanner hielt die Datenbank gesperrt,
+  während er bis zu 500 Dateien nacheinander ansah. Wollte das Fenster in
+  dieser Zeit selbst etwas schreiben (Stern, Blättern in der Lupe), stand
+  es bis zu 30 Sekunden still. Dasselbe beim Abgleich, während Prüfsummen
+  gebildet wurden. Jetzt wird erst gelesen und dann kurz geschrieben.
+- Blättern in der Lupe schreibt nur noch, wenn sich etwas geändert hat.
+- **exiftool** hat eine Zeitgrenze. Bleibt es an einer Datei hängen, wird
+  es neu gestartet und der Rest weiter eingelesen.
+- Steht das Fenster länger als fünf Sekunden, schreibt Wimmich in die
+  `fehler.log`, woran es gerade hängt.
+- **R** dreht nach rechts, **L** nach links, auch mehrere Bilder auf
+  einmal im Raster. Die Datei bleibt unverändert: die Drehung ist ein
+  Bearbeitungsschritt und wirkt beim Export. Ein Zuschnitt dreht sich mit.
+
 ## Durchsicht (0.4.3)
 
 Keine neuen Funktionen, nur Korrekturen aus einer Prüfung des
@@ -467,11 +504,12 @@ hier sitzen. **F1** zeigt sie im Programm.
 | Z | Zoom umschalten · Strg +/− stufenweise |
 | **+ / −** | Belichtung (ohne Strg) |
 | **W** | Pipette für den Weißabgleich |
+| **R / L** | 90° nach rechts / links drehen, in Lupe und Vollbild das gezeigte Bild, im Raster die ganze Auswahl |
 | **C** | Zuschnitt an/aus |
 | darin 1–6 | frei, 3:2, 4:3, 1:1, 16:9, 5:4 — gleiche Ziffer nochmal kippt hoch ⇄ quer |
 | darin Enter / Esc | übernehmen / abbrechen · Shift+C hebt auf |
 | B | Vorher / Nachher |
-| F | Vollbild — nur das Bild, keine Leisten |
+| F | Vollbild — nur das Bild auf Schwarz, Pfeile blättern |
 | Tab | Leisten, linke Spalte (mit Suchfeld) und Panel ein/aus |
 | I | Bildangaben |
 | Strg+A / Strg+D | alles wählen / Auswahl aufheben |
@@ -720,7 +758,7 @@ Strg+, oder „Einstellungen" in der Werkzeugleiste. Drei Reiter:
 | Vollbild | F oder Doppelklick |
 | Bildangaben | I |
 | Blättern | Pfeiltasten, Leertaste |
-| Zurück | Esc — erst Vollbild, dann Zoom, dann schließen |
+| Zurück | Esc — schließt das Vollbild und führt dorthin zurück, wo es aufging; sonst erst Zoom, dann Lupe |
 
 ## Dateien
 

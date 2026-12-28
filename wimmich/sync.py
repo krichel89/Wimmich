@@ -210,8 +210,13 @@ class SyncWorker(QObject):
                         result.errors.append(f"{row['filename']}: {exc}")
                         # Damit die Schleife nicht ewig dieselbe Datei zieht
                         self._db.set_immich(row["path"], self._server, "", None)
+                        self._db.commit()
                         continue
                     self._db.set_checksum(row["id"], checksum)
+                    # SOFORT festschreiben. Sonst bliebe die Datenbank
+                    # gesperrt, während die nächste Datei ganz gelesen
+                    # wird, und das Fenster stünde so lange still.
+                    self._db.commit()
                 key = str(row["id"])
                 items.append((key, checksum))
                 by_id[key] = dict(row) | {"checksum": checksum}
@@ -246,6 +251,10 @@ class SyncWorker(QObject):
                                         row["checksum"])
                     done += 1
                 self._report(f"Abgeglichen: {done} von {offen}", done, offen)
+
+            # Vor dem Netz festschreiben - sonst hält der erste Upload die
+            # Datenbank fest.
+            self._db.commit()
 
             # Uploads GLEICHZEITIG: sie warten fast nur auf das Netz.
             # Gemessen bei 150 ms Serverantwort: viermal so schnell mit
@@ -370,6 +379,7 @@ class SyncWorker(QObject):
 
         if not self._cancel:
             entfernt = self._db.prune_remote(jetzt, self._server)
+            self._db.commit()
             self._report(f"Serverbilder: {gesamt} bekannt"
                          + (f", {entfernt} nicht mehr vorhanden" if entfernt else ""),
                          gesamt, gesamt, force=True)

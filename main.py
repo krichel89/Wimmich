@@ -52,6 +52,7 @@ def main() -> int:
     fenster.append(window)
     window.show()
     startbild.fertig(window)
+    wache = crashlog.haengerwache(__version__, window)  # noqa: F841
     return app.exec()
 
 

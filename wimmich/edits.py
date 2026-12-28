@@ -107,6 +107,32 @@ class EditStack:
     def __bool__(self) -> bool:
         return bool(self.steps)
 
+    def vierteldrehung(self, richtung: int) -> None:
+        """Um 90 Grad weiterdrehen, 1 = im Uhrzeigersinn, -1 = dagegen.
+
+        Der Zuschnitt sitzt im GEDREHTEN Rahmen und muss deshalb mit,
+        sonst zeigte er nach der Drehung einen anderen Ausschnitt.
+        """
+        schritt = 1 if richtung > 0 else -1
+        geo = self.single(GEOMETRY)
+        self.remove_kind(GEOMETRY)
+        geo = geo or Step(kind=GEOMETRY)
+        geo.quarters = (geo.quarters + schritt) % 4
+        if not geometry_is_neutral(geo):
+            self.add(geo)
+        self.zuschnitt_drehen(schritt)
+
+    def zuschnitt_drehen(self, richtung: int) -> None:
+        schnitt = self.single(CROP)
+        if schnitt is None:
+            return
+        x, y, b, h = schnitt.x, schnitt.y, schnitt.width, schnitt.height
+        schnitt.width, schnitt.height = h, b
+        if richtung > 0:
+            schnitt.x, schnitt.y = 1.0 - y - h, x
+        else:
+            schnitt.x, schnitt.y = y, 1.0 - x - b
+
     # -- Speichern -----------------------------------------------------
 
     def to_json(self) -> str:

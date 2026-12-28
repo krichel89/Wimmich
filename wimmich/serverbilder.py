@@ -732,6 +732,9 @@ class ServerbilderMixin:
         self._loupe_row = row
         self._loupe_path = ""
         self._want_full = False
+        self._direkt_gezeigt = False
+        self.canvas.original_kommt = False
+        self.canvas.set_lade_hinweis("")
         self._show_before = False
         self._stroke = []
         self.panel.sperre(

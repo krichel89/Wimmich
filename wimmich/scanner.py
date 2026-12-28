@@ -18,6 +18,9 @@ from .exif import ExifTool, read_fast
 
 _METADATA_BATCH = 400
 _COMMIT_EVERY = 500
+# exiftool in kleinen Stapeln: bleibt es an einer Datei hängen, sind nur
+# diese betroffen, und die Zeitgrenze (exif.py) greift früh genug.
+_EXIFTOOL_BATCH = 50
 
 
 class ScanWorker(QObject):
@@ -135,7 +138,6 @@ class ScanWorker(QObject):
         self._db.merker_setzen("texte_nachgelesen", "1")
 
     def _walk(self, root: Path):
-        pending = 0
         for dirpath, dirnames, filenames in os.walk(root):
             if self._cancel:
                 return
@@ -148,7 +150,14 @@ class ScanWorker(QObject):
                 dirnames[:] = []
                 continue
             seen: set[str] = set()
-            count = 0
+            # ERST alle Dateien ansehen, DANN schreiben. Vorher stand jedes
+            # stat() zwischen zwei Schreibbefehlen, und damit blieb die
+            # Datenbank für bis zu 500 Dateien gesperrt. Auf langsamen
+            # Laufwerken sind das viele Sekunden, und so lange stand das
+            # Fenster, sobald es selbst etwas schreiben wollte (Stern,
+            # Blättern in der Lupe, Maße einer Kachel). Gemessen bei 8 ms
+            # je Datei: 25 s Stillstand für einen Stern.
+            gefunden: list[tuple[str, str, str, os.stat_result]] = []
 
             for name in sorted(filenames):
                 ext = Path(name).suffix.lower()
@@ -163,20 +172,27 @@ class ScanWorker(QObject):
                     stat = os.stat(full)
                 except OSError:
                     continue
-                self._db.upsert_file(
-                    path=full,
-                    folder=folder,
-                    filename=name,
-                    ext=ext,
-                    is_raw=ext in RAW_EXTS,
-                    filesize=stat.st_size,
-                    mtime=stat.st_mtime,
-                )
-                count += 1
-                pending += 1
-                if pending >= _COMMIT_EVERY:
-                    self._db.commit()
-                    pending = 0
+                gefunden.append((full, name, ext, stat))
+                if len(gefunden) % _COMMIT_EVERY == 0:
+                    if self._cancel:
+                        return
+                    self.progress.emit(
+                        f"Sehe nach: {folder} ({len(gefunden)} Dateien)",
+                        len(gefunden))
+
+            count = len(gefunden)
+            for i in range(0, count, _COMMIT_EVERY):
+                for full, name, ext, stat in gefunden[i:i + _COMMIT_EVERY]:
+                    self._db.upsert_file(
+                        path=full,
+                        folder=folder,
+                        filename=name,
+                        ext=ext,
+                        is_raw=ext in RAW_EXTS,
+                        filesize=stat.st_size,
+                        mtime=stat.st_mtime,
+                    )
+                self._db.commit()
 
             gone = self._db.delete_missing(folder, seen) if seen or count == 0 else 0
             if count or gone:
@@ -263,19 +279,26 @@ class ScanWorker(QObject):
                 return
 
     def _mit_exiftool(self, pfade: list[str]) -> dict[str, dict]:
-        """Stapel lesen; reißt EINE Datei exiftool mit, einzeln weiter."""
-        try:
-            return self._exif.read_batch(pfade)
-        except Exception:
-            ergebnis: dict[str, dict] = {}
-            for pfad in pfade:
+        """In kleinen Stapeln lesen; reißt EINE Datei exiftool mit,
+        geht dieser Stapel einzeln weiter."""
+        ergebnis: dict[str, dict] = {}
+        for i in range(0, len(pfade), _EXIFTOOL_BATCH):
+            teil = pfade[i:i + _EXIFTOOL_BATCH]
+            if self._cancel:
+                break
+            try:
+                ergebnis.update(self._exif.read_batch(teil))
+                continue
+            except Exception:
+                pass
+            for pfad in teil:
                 if self._cancel:
                     break
                 try:
                     ergebnis.update(self._exif.read_batch([pfad]))
                 except Exception:
                     continue
-            return ergebnis
+        return ergebnis
 
     def _read_sidecars(self, rows) -> dict[int, dict]:
         """Liest vorhandene XMP-Sidecars zu RAW-Dateien.

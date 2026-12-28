@@ -12,10 +12,10 @@ hier weiter sitzen:
 
 from __future__ import annotations
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap
 from PyQt6.QtWidgets import (
-    QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QLabel,
+    QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QLabel, QPushButton,
 )
 
 from . import theme
@@ -27,6 +27,8 @@ class ImageView(QGraphicsView):
     zoom_requested = pyqtSignal()        # Klick: die volle Ebene wird gebraucht
     zoom_changed = pyqtSignal(float)     # aktueller Faktor, 1.0 = 100 %
     fullscreen_requested = pyqtSignal()
+    blaettern = pyqtSignal(int)          # Pfeilknopf im Vollbild: -1 / +1
+    vollbild_schliessen = pyqtSignal()   # ✕ im Vollbild
 
     # Zoombereich: nach unten die Einpassung bzw. 50 % - je nachdem, was
     # kleiner ist -, nach oben 200 %. Frueher waren 5 % bis 800 % erlaubt;
@@ -59,12 +61,132 @@ class ImageView(QGraphicsView):
         self._fit = True
         self._source: QImage | None = None
         self._press_pos = None
+        # Es war Originalgröße verlangt, gezeigt wird aber noch die
+        # kleinere Fassung. Kommt die große, wird auf ECHTE 100 % gestellt.
+        self._will_original = False
+        self._klickstelle: tuple[float, float] | None = None
+        # Das Fenster meldet, dass die Originalfassung unterwegs ist
+        self.original_kommt = False
 
         # Statusanzeige unten rechts (Sterne, Farbe) - im Vollbild ist
         # die Statuszeile des Fensters nicht sichtbar.
         self.overlay = _overlay_label(self, 16)
         # Bildangaben oben links, mit i umschaltbar.
         self.info_overlay = _overlay_label(self, 14)
+        self._vollbild_bauen()
+
+    # -- Vollbild wie im Salon des Commons -----------------------------
+    #
+    # Vorlage ist fullView() aus Haralds salon.js: schwarzer Grund, nur
+    # das Bild, Klick schaltet zwischen eingepasst und Originalgröße, ein
+    # runder Knopf schließt. Dazu Pfeile zum Blättern; Knöpfe und
+    # Mauszeiger verschwinden, sobald die Maus ruht.
+
+    RUHE_MS = 2000
+
+    def _vollbild_bauen(self) -> None:
+        self._vollbild = False
+        rund = ("QPushButton { background: rgba(0,0,0,%s); color: white; "
+                "border: none; border-radius: %dpx; font-size: %dpx; "
+                "padding: 0; } QPushButton:hover { background: "
+                "rgba(70,70,70,200); }")
+        self.knopf_zu = QPushButton("✕", self)
+        self.knopf_zu.setFixedSize(40, 40)
+        self.knopf_zu.setStyleSheet(rund % ("136", 20, 20))
+        self.knopf_zu.setToolTip("Vollbild schließen (Esc)")
+        self.knopf_zu.clicked.connect(self.vollbild_schliessen)
+        self.knopf_zurueck = QPushButton("‹", self)
+        self.knopf_weiter = QPushButton("›", self)
+        for knopf, schritt, tipp in (
+                (self.knopf_zurueck, -1, "Zurück (←)"),
+                (self.knopf_weiter, 1, "Weiter (→)")):
+            knopf.setFixedSize(44, 76)
+            knopf.setStyleSheet(rund % ("102", 4, 34))
+            knopf.setToolTip(tipp)
+            knopf.clicked.connect(
+                lambda _c=False, s=schritt: self.blaettern.emit(s))
+        for knopf in self._knoepfe():
+            knopf.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            knopf.setCursor(Qt.CursorShape.PointingHandCursor)
+            knopf.hide()
+        self.lade_hinweis = QLabel("", self)
+        self.lade_hinweis.setStyleSheet(
+            "background: rgba(0,0,0,153); color: white; padding: 6px 12px; "
+            "border-radius: 14px; font-size: 13px;")
+        self.lade_hinweis.hide()
+        self._ruhe = QTimer(self)
+        self._ruhe.setSingleShot(True)
+        self._ruhe.setInterval(self.RUHE_MS)
+        self._ruhe.timeout.connect(self._maus_ruht)
+
+    def _knoepfe(self) -> tuple[QPushButton, ...]:
+        return self.knopf_zu, self.knopf_zurueck, self.knopf_weiter
+
+    def set_vollbild(self, an: bool) -> None:
+        self._vollbild = an
+        self.setBackgroundBrush(QColor("#000000" if an else theme.VIEWER_BG))
+        self.viewport().setMouseTracking(an)
+        self.set_lade_hinweis("")
+        if an:
+            self._maus_regt_sich()
+        else:
+            self._ruhe.stop()
+            for knopf in self._knoepfe():
+                knopf.hide()
+            self.viewport().unsetCursor()
+            # Den Handzeiger zurück, falls noch gezoomt ist
+            self.setDragMode(self.dragMode())
+
+    def set_lade_hinweis(self, text: str) -> None:
+        self.lade_hinweis.setText(text)
+        self.lade_hinweis.adjustSize()
+        self.lade_hinweis.setVisible(bool(text))
+        self._place_vollbild()
+
+    def _place_vollbild(self) -> None:
+        breite, hoehe = self.width(), self.height()
+        self.knopf_zu.move(breite - 40 - 12, 10)
+        mitte = (hoehe - self.knopf_weiter.height()) // 2
+        self.knopf_zurueck.move(0, mitte)
+        self.knopf_weiter.move(breite - self.knopf_weiter.width(), mitte)
+        self.lade_hinweis.move((breite - self.lade_hinweis.width()) // 2,
+                               hoehe - self.lade_hinweis.height() - 16)
+
+    def _maus_regt_sich(self) -> None:
+        self._place_vollbild()
+        for knopf in self._knoepfe():
+            knopf.show()
+            knopf.raise_()
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if self._fit
+                                  else Qt.CursorShape.OpenHandCursor)
+        self._ruhe.start()
+
+    def _maus_ruht(self) -> None:
+        if not self._vollbild:
+            return
+        if any(k.underMouse() for k in self._knoepfe()):
+            self._ruhe.start()       # nicht unter dem Zeiger wegziehen
+            return
+        for knopf in self._knoepfe():
+            knopf.hide()
+        self.viewport().setCursor(Qt.CursorShape.BlankCursor)
+
+    def mouseMoveEvent(self, event) -> None:
+        super().mouseMoveEvent(event)
+        if self._vollbild:
+            if event.buttons():
+                self._klickstelle = None
+                self._ruhe.start()   # beim Ziehen den Handzeiger lassen
+            else:
+                self._maus_regt_sich()
+
+    def schieben(self, waagerecht: float, senkrecht: float) -> None:
+        """Ausschnitt verschieben, in Bruchteilen der Anzeigefläche."""
+        self._klickstelle = None
+        for leiste, anteil, laenge in (
+                (self.horizontalScrollBar(), waagerecht, self.viewport().width()),
+                (self.verticalScrollBar(), senkrecht, self.viewport().height())):
+            leiste.setValue(leiste.value() + round(anteil * laenge))
 
     # -- Inhalt --------------------------------------------------------
 
@@ -92,7 +214,24 @@ class ImageView(QGraphicsView):
         if not keep_view:
             self.fit()
             return
-        if not old_width or not pixmap.width() or old_width == pixmap.width():
+        if not old_width or not pixmap.width():
+            return
+
+        if self._will_original and pixmap.width() >= old_width:
+            # „100 %" hieß bisher 100 % der VORSCHAU: kam das Original,
+            # blieb nur dieselbe Größe auf dem Schirm stehen, bei einem
+            # 45-MP-Bild also 31 %. Jetzt wird nachgezogen, und zwar an
+            # der Klickstelle: die Vorschau ist oft zu klein, um sie
+            # schon in die Mitte zu rücken.
+            stelle = self._klickstelle
+            if stelle is None:
+                mitte = self.mapToScene(self.viewport().rect().center())
+                stelle = (mitte.x() / old_width,
+                          mitte.y() / max(1, before.height()))
+            self.set_zoom(1.0, anchor=QPointF(stelle[0] * pixmap.width(),
+                                              stelle[1] * pixmap.height()))
+            return
+        if old_width == pixmap.width():
             return
 
         if self._fit:
@@ -104,9 +243,8 @@ class ImageView(QGraphicsView):
             centre = self.mapToScene(self.viewport().rect().center())
             ratio = old_width / pixmap.width()
             scale = pixmap.width() / old_width
-            self.set_zoom(self.zoom_factor() * ratio,
-                          anchor=QPointF(centre.x() * scale,
-                                         centre.y() * scale))
+            anker = QPointF(centre.x() * scale, centre.y() * scale)
+            self.set_zoom(self.zoom_factor() * ratio, anchor=anker)
 
     def has_image(self) -> bool:
         return self._source is not None and not self._item.pixmap().isNull()
@@ -139,6 +277,7 @@ class ImageView(QGraphicsView):
 
     def fit(self) -> None:
         self._fit = True
+        self._will_original = False
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         if not self._item.pixmap().isNull():
             self.fitInView(self._item, Qt.AspectRatioMode.KeepAspectRatio)
@@ -167,6 +306,7 @@ class ImageView(QGraphicsView):
             return
         factor = max(untergrenze, min(self.MAX_ZOOM, factor))
         self._fit = False
+        self._will_original = False
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         center = (anchor if anchor is not None
                   else self.mapToScene(self.viewport().rect().center()))
@@ -205,7 +345,18 @@ class ImageView(QGraphicsView):
         self.set_zoom(self.zoom_factor() * (1.25 ** direction))
 
     def zoom_100(self, anchor=None) -> None:
-        self.set_zoom(1.0, anchor)
+        if not self.original_kommt:
+            self.set_zoom(1.0, anchor)
+            return
+        # Ist die Vorschau kleiner als der Schirm, bliebe set_zoom(1.0)
+        # auf „eingepasst" oder verkleinerte sogar, bis das Original da ist.
+        self.original_kommt = False
+        self.set_zoom(max(1.0, self.fit_factor() * 1.01), anchor)
+        self._will_original = not self._fit
+        pixmap = self._item.pixmap()
+        self._klickstelle = (
+            (anchor.x() / pixmap.width(), anchor.y() / pixmap.height())
+            if anchor is not None and not pixmap.isNull() else None)
 
     def toggle_zoom(self, anchor=None) -> None:
         if self._fit:
@@ -251,6 +402,7 @@ class ImageView(QGraphicsView):
             # neben dem Bild sichtbar.
             self.set_zoom(self.zoom_factor())
         self._place_overlay()
+        self._place_vollbild()
 
     def wheelEvent(self, event) -> None:
         if not self.has_image():

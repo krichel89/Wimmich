@@ -114,6 +114,9 @@ class MasseWorker(QObject):
                     conn.execute(
                         "UPDATE photos SET width=?, height=? WHERE path=?",
                         (echt[0], echt[1], pfad))
+                    # Sofort festschreiben, sonst wartet das Fenster mit,
+                    # während hier die nächsten Dateien gelesen werden.
+                    conn.commit()
                     berichtigt += 1
                 except Exception:
                     crashlog.protokolliere("Maße berichtigen")

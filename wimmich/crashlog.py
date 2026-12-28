@@ -114,6 +114,65 @@ def protokolliere(kopf: str = "") -> None:
     schreibe(traceback.format_exc(), kopf=kopf)
 
 
+# -- Hänger ------------------------------------------------------------
+#
+# Eine Ausnahme hinterlässt eine Spur, ein Hänger nicht: das Fenster
+# steht, und im Protokoll ist nichts. Deshalb schlägt hier im Fensterfaden
+# ein Zeitgeber, und ein eigener Faden sieht nach, ob er noch schlägt.
+
+HAENGER_SEKUNDEN = 5.0
+_herz = 0.0
+
+
+def haengerwache(app_version: str = "", parent=None):
+    """Steht das Fenster länger als fünf Sekunden, kommt eine Zeile ins
+    Protokoll, wo ALLE Fäden gerade stecken. Je Hänger ein Eintrag.
+
+    Offene Dialoge zählen nicht: sie haben eine eigene Ereignisschleife,
+    und der Zeitgeber läuft darin weiter. Rückgabe: der Zeitgeber.
+    """
+    from PyQt6.QtCore import QTimer
+
+    fensterfaden = threading.get_ident()
+
+    def schlag() -> None:
+        global _herz
+        _herz = time.monotonic()
+
+    schlag()
+    geber = QTimer(parent)
+    geber.setInterval(500)
+    geber.timeout.connect(schlag)
+    geber.start()
+
+    def wache() -> None:
+        gemeldet = 0.0
+        while True:
+            zuvor = time.monotonic()
+            time.sleep(1.0)
+            jetzt = time.monotonic()
+            if jetzt - zuvor > 5.0:
+                continue            # der Rechner hat geschlafen
+            if jetzt - _herz < HAENGER_SEKUNDEN or gemeldet == _herz:
+                continue
+            gemeldet = _herz
+            namen = {f.ident: f.name for f in threading.enumerate()}
+            teile = []
+            for kennung, rahmen in sys._current_frames().items():
+                if kennung == threading.get_ident():
+                    continue
+                name = ("FENSTER" if kennung == fensterfaden
+                        else namen.get(kennung, str(kennung)))
+                teile.append(f"--- {name}\n"
+                             + "".join(traceback.format_stack(rahmen)))
+            teile.sort(key=lambda t: not t.startswith("--- FENSTER"))
+            schreibe("\n".join(teile),
+                     kopf=f"Wimmich {app_version}: Fenster steht still")
+
+    threading.Thread(target=wache, name="Haengerwache", daemon=True).start()
+    return geber
+
+
 def _zeige_meldung(typ, wert, parent_getter) -> None:
     """Meldung anzeigen - ohne dabei selbst einen Fehler auszulösen."""
     global _dialog_offen
