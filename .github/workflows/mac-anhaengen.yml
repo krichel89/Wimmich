@@ -1,0 +1,44 @@
+name: Mac-Paket an Release hängen
+
+# Die Mac-Fassung wird im Repository Cammello signiert (Ablauf
+# wimmich-mac.yml), weil dort die Signatur-Geheimnisse liegen. Dieser
+# Ablauf holt das fertige Paket von dort und hängt es an einen
+# vorhandenen Release. Die Prüfsumme steht im Protokoll des Signierlaufs.
+on:
+  workflow_dispatch:
+    inputs:
+      cammello_lauf:
+        description: "Nummer des Signierlaufs in Cammello"
+        type: string
+        required: true
+      sha256:
+        description: "Prüfsumme aus dem Protokoll des Signierlaufs"
+        type: string
+        required: true
+      release_tag:
+        description: "Vorhandener Release, z. B. v0.4.7"
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  anhaengen:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LAUF: ${{ inputs.cammello_lauf }}
+      SUMME: ${{ inputs.sha256 }}
+      TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Holen, prüfen, anhängen
+        run: |
+          set -euo pipefail
+          gh run download "$LAUF" --repo krichel89/Cammello \
+            --name Wimmich_Mac_signiert --dir paket
+          datei="paket/Wimmich_${TAG#v}_Mac.zip"
+          test -f "$datei" || { ls paket; echo "::error::Paket passt nicht zu $TAG"; exit 1; }
+          echo "$SUMME  $datei" | sha256sum --check
+          # Ohne --clobber: ein schon vorhandenes Paket wird nie ersetzt.
+          gh release upload "$TAG" "$datei" --repo "$GITHUB_REPOSITORY"
