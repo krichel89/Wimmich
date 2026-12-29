@@ -168,6 +168,8 @@ class PhotoModel(QAbstractListModel):
     masse_bekannt = pyqtSignal(QModelIndex)
     # Pfad, richtige Breite, richtige Hoehe - fuer den Eintrag im Index
     masse_berichtigt = pyqtSignal(str, int, int)
+    # Eine Vorschau wurde bestellt - die Sanduhr sieht dann nach
+    kachel_verlangt = pyqtSignal()
 
     def __init__(self, exiftool=None, thumb_edge: int = 256, parent=None) -> None:
         super().__init__(parent)
@@ -495,6 +497,7 @@ class PhotoModel(QAbstractListModel):
             return pixmap
         if row not in self._requested:
             self._requested.add(row)
+            self.kachel_verlangt.emit()
             if item.get("_person"):
                 # Gesichter haengen am selben Deckel und derselben Pause
                 # wie die Serverkacheln - nur der Weg zum Server ist ein
@@ -636,6 +639,10 @@ class PhotoModel(QAbstractListModel):
             return
         self._merke_vorschau(row, self._placeholder)
         self._touch(row)
+
+    def wartet(self, row: int) -> bool:
+        """Ist die Vorschau dieser Zeile bestellt, aber noch nicht da?"""
+        return row in self._requested and row not in self._pixmaps
 
     def kachel_stand(self) -> tuple[int, int, int]:
         """(Bildzeilen, Vorschau vorhanden, Vorschau leer geblieben)."""

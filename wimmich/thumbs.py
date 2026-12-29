@@ -10,8 +10,9 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image
 
+from . import drehmarke
 from .config import THUMB_DIR, is_raw
 
 try:  # rawpy ist optional - ohne rawpy geht nur die eingebettete Vorschau
@@ -32,6 +33,10 @@ def cache_key(path: str, mtime: float, size: int, edge: int,
     ein voller Cache wird also nicht entwertet.
     """
     roh = f"{path}|{mtime:.0f}|{size}|{edge}"
+    if is_raw(path):
+        # Seit 0.4.7 zählt auch die Drehung aus der XMP-Datei daneben.
+        # Ohne sie im Schlüssel bliebe die liegende Kachel stehen.
+        roh += f"|d{drehmarke.aus_beiwagen(path) or 0}"
     if steps:
         roh += "|" + hashlib.sha1(steps.encode("utf-8", "replace")).hexdigest()[:16]
     return hashlib.sha1(roh.encode("utf-8", errors="replace")).hexdigest()
@@ -64,7 +69,6 @@ def get_thumbnail(path: str, mtime: float, filesize: int, edge: int = 256,
         return None
 
     try:
-        image = ImageOps.exif_transpose(image)
         image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
         if image.mode not in ("RGB", "L"):
             image = image.convert("RGB")
@@ -115,11 +119,15 @@ def _load_for_thumb(path: str, edge: int, exiftool) -> Image.Image | None:
             bild.draft("RGB", (edge * 2, edge * 2))
         except Exception:
             pass
-        return bild
+        # ERST laden, dann fragen: TIFF richtet Pillow beim Laden selbst
+        # auf und nimmt die Marke weg.
+        bild.load()
+        return drehmarke.aufrichten(bild, drehmarke.aus_bild(bild))
 
     embedded = _embedded_preview(path, edge, exiftool)
     if embedded is not None:
-        return embedded
+        return drehmarke.aufrichten(embedded, drehmarke.fuer_raw_vorschau(
+            path, *embedded.size, drehmarke.aus_bild(embedded)))
     return load_raw_full(path, half_size=True)
 
 
@@ -214,6 +222,7 @@ def load_raw_full(path: str, half_size: bool = False) -> Image.Image | None:
                 half_size=half_size,
                 no_auto_bright=False,
                 output_bps=8,
+                **drehmarke.entwickler_angaben(path),
             )
         return Image.fromarray(rgb)
     except Exception:
@@ -227,7 +236,7 @@ def load_full_image(path: str) -> Image.Image | None:
             return load_raw_full(path, half_size=False)
         image = Image.open(path)
         image.load()
-        return ImageOps.exif_transpose(image)
+        return drehmarke.aufrichten(image, drehmarke.aus_bild(image))
     except Exception:
         return None
 

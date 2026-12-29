@@ -24,11 +24,8 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from . import crashlog
+from . import crashlog, drehmarke
 from .previews import read_orientation
-
-# Exif-Ausrichtungen, die eine Vierteldrehung bedeuten
-GEDREHT = (5, 6, 7, 8)
 
 
 def masse_der_datei(pfad: str) -> tuple[int, int] | None:
@@ -40,10 +37,10 @@ def masse_der_datei(pfad: str) -> tuple[int, int] | None:
     try:
         from PIL import Image
         with Image.open(pfad) as bild:
-            breite, hoehe = bild.size
+            breite, hoehe = drehmarke.rohmasse(bild)
     except Exception:
         return None
-    if read_orientation(pfad) in GEDREHT:
+    if read_orientation(pfad) in drehmarke.VIERTEL:
         breite, hoehe = hoehe, breite
     return breite, hoehe
 

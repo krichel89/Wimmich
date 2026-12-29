@@ -29,6 +29,7 @@ class ScanWorker(QObject):
     """Durchläuft Bibliotheksordner und füllt den Index."""
 
     progress = pyqtSignal(str, int)      # Meldung, Anzahl bisher
+    ordner_beginnt = pyqtSignal(str)     # Ordnerpfad
     folder_done = pyqtSignal(str, int)   # Ordnerpfad, Anzahl Bilder
     finished = pyqtSignal(int, int)      # gefunden, entfernt
     failed = pyqtSignal(str)
@@ -151,6 +152,7 @@ class ScanWorker(QObject):
                 # Nicht hineinlaufen: der ganze Zweig bleibt draußen
                 dirnames[:] = []
                 continue
+            self.ordner_beginnt.emit(folder)
             seen: set[str] = set()
             # ERST alle Dateien ansehen, DANN schreiben. Vorher stand jedes
             # stat() zwischen zwei Schreibbefehlen, und damit blieb die

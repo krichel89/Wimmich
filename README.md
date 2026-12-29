@@ -1,4 +1,4 @@
-# Wimmich 0.4.6
+# Wimmich 0.4.7
 
 Lokale Fotoverwaltung als Picasa-Ersatz. Etappe 1: Ordnerbaum, Rasteransicht,
 Vollbild, Bewertungen, Suche über den Index, RAW+JPG als Stapel.
@@ -38,6 +38,31 @@ GPL v3.
 
 **0.3.14:** Metadaten und Vorschauen deutlich schneller, Filterleiste
 mit Sternen und Farben, Diagnosefenster.
+
+## Drehangaben und Sanduhr (0.4.7)
+
+**Wie herum ein Bild gehört**, entscheidet jetzt eine Stelle
+(`wimmich/drehmarke.py`) für Raster, Lupe und Maße. Berichtigt sind:
+
+- RAW, das in Lightroom oder Bridge gedreht wurde: Die Drehung steht nur
+  in der XMP-Datei daneben und wurde übersehen.
+- RAW, dessen eingebettete Vorschau keine Drehmarke trägt: Die Kachel lag
+  auf der Seite, die Lupe zeigte es richtig. Umgekehrt wird eine schon
+  aufrechte Vorschau nicht mehr ein zweites Mal gekippt.
+- Drehmarken, die alte Programme als Byte oder Text geschrieben haben.
+- Gespiegelt gedrehte Bilder (Marken 5 und 7) standen in der Lupe auf
+  dem Kopf.
+- TIFF mit Drehmarke hatte vertauschte Maße.
+
+RAW-Kacheln entstehen deshalb einmal neu. Steht in einer Datei gar keine
+Drehangabe, kann Wimmich sie nicht aufrichten. Extras → Diagnose zeigt für
+das ausgewählte Bild alle Angaben, auch eine aus Picasa.
+
+**Sanduhr:** Fehlen im Raster Vorschauen oder wird der angezeigte Ordner
+gerade gelesen, steht sie nach einer halben Sekunde in der Mitte, mit dem
+Stand darunter. Eine leere Ansicht füllt sich schon, sobald der erste
+Ordner gelesen ist, nicht erst am Ende. Danach bleibt sie beim
+ausgewählten Bild stehen, statt an den Anfang zu springen.
 
 ## Mac-Fassung (0.4.6)
 

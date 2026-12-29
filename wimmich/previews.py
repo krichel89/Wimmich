@@ -18,12 +18,14 @@ statt einmal je Ebene spart bei RAW ein komplettes rawpy.imread.
 from __future__ import annotations
 
 import io
+import os
 import threading
 from collections import OrderedDict
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
 from PyQt6.QtGui import QImage
 
+from . import drehmarke
 from .config import is_raw
 
 try:
@@ -68,7 +70,7 @@ def _qimage_von_pillow(quelle) -> QImage | None:
     """Notweg: mit Pillow dekodieren und als QImage zurueckgeben.
 
     `quelle` ist ein Pfad oder JPEG-Bytes. Die Ausrichtung wird hier
-    NICHT angewandt - darum kuemmert sich decode() weiter unten, sonst
+    NICHT angewandt - darum kuemmert sich der Aufrufer, sonst
     wuerde zweimal gedreht.
     """
     if not HAVE_PIL:
@@ -79,17 +81,21 @@ def _qimage_von_pillow(quelle) -> QImage | None:
         else:
             bild = Image.open(str(quelle))
         bild.load()
-        if bild.mode != "RGB":
-            bild = bild.convert("RGB")
-        nutzlast = bild.tobytes()
-        breite, hoehe = bild.size
+        fertig = _als_qimage(bild)
         bild.close()
-        # .copy(), weil QImage den Puffer sonst nur ausleiht und er
-        # nach dieser Funktion nicht mehr existiert.
-        return QImage(nutzlast, breite, hoehe, breite * 3,
-                      QImage.Format.Format_RGB888).copy()
+        return fertig
     except Exception:
         return None
+
+
+def _als_qimage(bild) -> QImage:
+    if bild.mode != "RGB":
+        bild = bild.convert("RGB")
+    breite, hoehe = bild.size
+    # .copy(), weil QImage den Puffer sonst nur ausleiht und er
+    # nach dieser Funktion nicht mehr existiert.
+    return QImage(bild.tobytes(), breite, hoehe, breite * 3,
+                  QImage.Format.Format_RGB888).copy()
 
 
 def lade_qimage(pfad: str) -> QImage:
@@ -131,40 +137,54 @@ def pixmap_aus_datei(pfad: str):
 
 # -- Orientierung ------------------------------------------------------
 
-_orientation: dict[str, int] = {}
+_orientation: dict[str, tuple[float, int]] = {}
 _orientation_lock = threading.Lock()
 
 
 def read_orientation(path: str) -> int:
-    """EXIF-Ausrichtung (1-8), je Datei nur einmal gelesen."""
+    """Ausrichtung (1-8) einer Bilddatei, je Dateistand nur einmal gelesen.
+
+    RAW geht nicht hierüber, siehe drehmarke.fuer_raw_vorschau().
+    """
+    try:
+        stand = os.stat(path).st_mtime
+    except OSError:
+        return 1
     with _orientation_lock:
-        cached = _orientation.get(path)
-    if cached is not None:
-        return cached
+        bekannt = _orientation.get(path)
+    if bekannt is not None and bekannt[0] == stand:
+        return bekannt[1]
 
     value = 1
     try:
-        if is_raw(path) and HAVE_RAWPY:
-            with rawpy.imread(path) as raw:
-                # rawpy zählt Vierteldrehungen, EXIF zählt anders
-                value = {0: 1, 3: 3, 5: 8, 6: 6}.get(
-                    getattr(raw.sizes, "flip", 0), 1
-                )
-        elif HAVE_PIL:
+        if HAVE_PIL:
             with Image.open(path) as img:
-                exif = img.getexif()
-                value = int(exif.get(274, 1) or 1)
+                value = drehmarke.aus_bild(img)
     except Exception:
         value = 1
 
     with _orientation_lock:
-        _orientation[path] = value
+        _orientation[path] = (stand, value)
     return value
+
+
+def _aufrecht_von_pillow(path: str) -> QImage | None:
+    if not HAVE_PIL:
+        return None
+    try:
+        with Image.open(path) as bild:
+            bild.load()
+            # Nach load() hat TIFF keine Marke mehr, alle anderen schon
+            fertig = drehmarke.aufrichten(bild, drehmarke.aus_bild(bild))
+            return _als_qimage(fertig)
+    except Exception:
+        return None
 
 
 def clear_orientation_cache() -> None:
     with _orientation_lock:
         _orientation.clear()
+    drehmarke.vergessen()
 
 
 # -- Dekodieren --------------------------------------------------------
@@ -199,9 +219,9 @@ def _apply_orientation(image: QImage, orientation: int) -> QImage:
         2: QTransform().scale(-1, 1),
         3: QTransform().rotate(180),
         4: QTransform().scale(1, -1),
-        5: QTransform().rotate(90).scale(-1, 1),
+        5: QTransform().scale(-1, 1).rotate(90),
         6: QTransform().rotate(90),
-        7: QTransform().rotate(270).scale(-1, 1),
+        7: QTransform().scale(-1, 1).rotate(270),
         8: QTransform().rotate(270),
     }
     transform = transforms.get(orientation)
@@ -218,8 +238,12 @@ def decode(path: str, max_edge: int | None = None) -> QImage | None:
 
     if is_raw(path):
         data = _embedded_bytes(path)
+        marke = 1
         if data:
             image = lade_qimage_aus_bytes(data)
+            marke = drehmarke.fuer_raw_vorschau(
+                path, image.width(), image.height(),
+                drehmarke.marke_der_vorschau(data))
         if image.isNull():
             image = _develop_raw(path)
             if image is None or image.isNull():
@@ -227,12 +251,18 @@ def decode(path: str, max_edge: int | None = None) -> QImage | None:
             # Entwickelte Bilder stehen schon aufrecht
             return _scaled(image, max_edge)
     else:
-        image = lade_qimage(path)
+        image.load(path)
+        marke = read_orientation(path)
+        if image.isNull():
+            # Pillow kann mehr als Qt. TIFF richtet es beim Laden schon
+            # selbst auf, daher hier auch das Drehen ihm überlassen.
+            image = _aufrecht_von_pillow(path)
+            marke = 1
 
-    if image.isNull():
+    if image is None or image.isNull():
         return None
 
-    image = _apply_orientation(image, read_orientation(path))
+    image = _apply_orientation(image, marke)
     return _scaled(image, max_edge)
 
 
@@ -254,7 +284,8 @@ def _develop_raw(path: str) -> QImage | None:
     try:
         with rawpy.imread(path) as raw:
             rgb = raw.postprocess(use_camera_wb=True, no_auto_bright=False,
-                                  output_bps=8)
+                                  output_bps=8,
+                                  **drehmarke.entwickler_angaben(path))
         height, width, _ = rgb.shape
         payload = rgb.tobytes()
         return QImage(payload, width, height, width * 3,

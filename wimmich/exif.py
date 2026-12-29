@@ -17,6 +17,7 @@ import sys
 import threading
 from pathlib import Path
 
+from . import drehmarke
 from .config import find_exiftool, is_raw
 from .marks import clamp_rating
 
@@ -105,7 +106,7 @@ def read_fast(paths: list[str]) -> dict[str, dict]:
     for pfad in paths:
         try:
             with Image.open(pfad) as bild:
-                breite, hoehe = bild.size
+                breite, hoehe = drehmarke.rohmasse(bild)
                 exif = bild.getexif()
                 breite, hoehe = _gedreht(breite, hoehe, exif.get(274))
                 xmp = bild.info.get("xmp") or b""
@@ -536,11 +537,9 @@ def _gedreht(breite, hoehe, ausrichtung):
     ein Hochformat fuer ein Querformat - im dichten Raster bekaeme es
     dann eine viel zu breite Kachel.
     """
-    try:
-        wert = int(float(ausrichtung))
-    except (TypeError, ValueError):
-        return breite, hoehe
-    return (hoehe, breite) if wert in (5, 6, 7, 8) else (breite, hoehe)
+    if drehmarke.wert(ausrichtung) in drehmarke.VIERTEL:
+        return hoehe, breite
+    return breite, hoehe
 
 
 def _normalise(entry: dict) -> dict:

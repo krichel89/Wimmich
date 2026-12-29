@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from PyQt6.QtCore import (
-    QEvent, QFileSystemWatcher, QSize, Qt, QThread, QThreadPool, QTimer,
+    QEvent, QFileSystemWatcher, QPoint, QSize, Qt, QThread, QThreadPool, QTimer,
     pyqtSignal,
 )
 from PyQt6.QtGui import (
@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from . import (APP_NAME, LICENSE_SHORT, __version__, crashlog, marks,
+from . import (APP_NAME, LICENSE_SHORT, __version__, crashlog, drehmarke, marks,
                previews, retouch, theme, thumbs)
 from .config import Config, DB_PATH, ensure_dirs, find_exiftool
 from .db import Database
@@ -52,6 +52,7 @@ from .edits import (
 from .previews import decode as decode_image
 from .export import ExportDialog, ExportWorker
 from .masse import MasseWorker
+from .warte import Sanduhr
 from .verschieben import (
     DateienWorker, OrdnerWorker, liegt_darin, neue_pfade,
 )
@@ -455,6 +456,18 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._masse_speichern.timeout.connect(self._masse_sichern)
         self.grid.verticalScrollBar().valueChanged.connect(
             lambda _v: self._jahr_verzoegerer.start())
+
+        # Sanduhr in der Mitte, solange Bilder fehlen, die zu sehen
+        # sein müssten. Der Takt läuft nur, wenn etwas aussteht.
+        self.sanduhr = Sanduhr(self.grid)
+        self._scan_ordner = ""
+        self._scan_meldung = ""
+        self._warten_seit = 0.0
+        self._zwischenstand = 0.0
+        self._warte_takt = QTimer(self)
+        self._warte_takt.setInterval(200)
+        self._warte_takt.timeout.connect(self._warten_pruefen)
+        self.model.kachel_verlangt.connect(self._warten_beginnt)
 
         raster_seite = QWidget()
         raster_layout = QHBoxLayout(raster_seite)
@@ -3901,6 +3914,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
 
         self.start_scan.connect(worker.scan)
         worker.progress.connect(self._scan_progress)
+        worker.ordner_beginnt.connect(self._scan_ordner_beginnt)
+        worker.folder_done.connect(self._scan_ordner_fertig)
         worker.finished.connect(self._scan_finished)
         worker.failed.connect(self._scan_failed)
         thread.start()
@@ -3908,10 +3923,99 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._scan_thread = thread
         self._scan_worker = worker
         self.statusBar().showMessage("Einlesen läuft ...")
+        self._scan_ordner = ""
+        self._scan_meldung = "Einlesen läuft …"
+        self._warten_beginnt()
         self.start_scan.emit(roots)
 
     def _scan_progress(self, message: str, count: int) -> None:
         self.statusBar().showMessage(message)
+        self._scan_meldung = message
+
+    def _scan_ordner_beginnt(self, ordner: str) -> None:
+        self._scan_ordner = ordner
+        self._scan_meldung = f"Ordner wird gelesen: {Path(ordner).name}"
+
+    def _scan_ordner_fertig(self, _ordner: str, _anzahl: int) -> None:
+        """Ist die Ansicht noch leer, gleich zeigen, was schon da ist.
+
+        Vorher blieb sie bis zum Ende des GANZEN Durchlaufs leer, auch
+        wenn der angeklickte Ordner längst gelesen war. Sind schon
+        Bilder zu sehen, bleibt die Ansicht in Ruhe.
+        """
+        jetzt = time.monotonic()
+        if (self.model.rowCount() or self.in_loupe or self._selection is None
+                or jetzt - self._zwischenstand < 1.0):
+            return
+        self._zwischenstand = jetzt
+        self._refresh_view()
+
+    # -- Sanduhr -------------------------------------------------------
+
+    WARTEN_AB = 0.5      # Sekunden, vorher lohnt sich keine Sanduhr
+
+    def _warten_beginnt(self) -> None:
+        if not self._warte_takt.isActive():
+            self._warten_seit = 0.0
+            self._warte_takt.start()
+
+    def _fehlende_kacheln(self) -> int:
+        """Bestellte, noch leere Vorschauen im sichtbaren Ausschnitt."""
+        flaeche = self.grid.viewport().rect()
+        # In der Ecke selbst kann ein Zwischenraum liegen
+        erste = -1
+        for x, y in ((8, 8), (8, 40), (60, 60), (8, 120)):
+            index = self.grid.indexAt(QPoint(x, y))
+            if index.isValid():
+                erste = index.row()
+                break
+        if erste < 0:
+            return 0
+        fehlen = 0
+        for row in range(erste, min(erste + 2000, self.model.rowCount())):
+            ort = self.grid.visualRect(self.model.index(row, 0))
+            if ort.top() > flaeche.bottom():
+                break
+            if self.model.wartet(row):
+                fehlen += 1
+        return fehlen
+
+    def _warten_pruefen(self) -> None:
+        liest = self._scan_thread is not None
+        text = ""
+        if self.in_loupe:
+            fehlen = 0
+        else:
+            fehlen = self._fehlende_kacheln()
+            if liest and (not self.model.rowCount() or self._liest_angezeigten()):
+                text = self._scan_meldung
+            elif fehlen:
+                text = ("Noch 1 Vorschau" if fehlen == 1
+                        else f"Noch {fehlen} Vorschauen")
+        if text:
+            jetzt = time.monotonic()
+            if not self._warten_seit:
+                self._warten_seit = jetzt
+            if jetzt - self._warten_seit >= self.WARTEN_AB:
+                self.sanduhr.zeige(text)
+                self.sanduhr.mittig()
+            return
+        self._warten_seit = 0.0
+        self.sanduhr.weg()
+        if not liest:
+            self._warte_takt.stop()
+
+    def _liest_angezeigten(self) -> bool:
+        """Liest der Durchlauf gerade in dem Ordner, der zu sehen ist?"""
+        if (not self._scan_ordner or not self._selection
+                or self._selection[0] != "folder"):
+            return False
+        # Nur Text vergleichen: das läuft fünfmal je Sekunde im Fenster
+        # und darf kein Netzlaufwerk fragen.
+        gezeigt = str(Path(self._selection[1]))
+        return self._scan_ordner == gezeigt or (
+            self.recursive_button.isChecked()
+            and self._scan_ordner.startswith(gezeigt.rstrip("/\\") + os.sep))
 
     def _scan_finished(self, found: int, removed: int) -> None:
         self._teardown_scan()
@@ -3919,12 +4023,35 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             f"Fertig: {found} Dateien gepruft, {removed} verschwundene Einträge entfernt",
             6000,
         )
-        self._refresh_view()
+        self._ansicht_an_ort_erneuern()
         self._update_status()
 
         if self._sync_after_scan:
             self._sync_after_scan = False
             self._auto_sync()
+
+    def _ansicht_an_ort_erneuern(self) -> None:
+        """Neu laden, ohne den Anwender an den Anfang zu werfen."""
+        if self._vollbild_an:
+            self._refresh_view()        # wird dort nachgeholt
+            return
+        lupe = self.in_loupe
+        if lupe:
+            pfad = (self.model.row_data(self._loupe_row) or {}).get("path")
+        else:
+            index = self.grid.currentIndex()
+            pfad = ((self.model.row_data(index.row()) or {}).get("path")
+                    if index.isValid() else None)
+        if lupe:
+            self._save_edits()
+        self._refresh_view()
+        zeile = self._zeile_mit_pfad(pfad) if pfad else -1
+        if zeile < 0:
+            return
+        if lupe:
+            self._show_loupe(zeile)
+        else:
+            self._go_to(zeile)
 
     def _scan_failed(self, message: str) -> None:
         self._teardown_scan()
@@ -4120,7 +4247,9 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         # gemeint war. Gemessen wird das erste echte Bild MIT Pfad.
         zeitmessung = "keine Datei zum Messen"
         item = None
-        for r in self.model.photo_rows():
+        # Das ausgewählte Bild zuerst: so lässt sich ein einzelnes,
+        # auffälliges untersuchen.
+        for r in [*self._current_rows(), *self.model.photo_rows()]:
             kandidat = self.model.row_data(r)
             if kandidat and (kandidat.get("thumb_path") or kandidat.get("path")):
                 item = kandidat
@@ -4161,6 +4290,9 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                 + (" (aus dem Index, nicht aus der Ansicht)"
                    if aus_datenbank else "")
                 + "</td></tr>")
+            zeilen.append(
+                "<tr><td>Drehung</td><td colspan='2'>"
+                f"{_html_escape(drehmarke.auskunft(pfad))}</td></tr>")
 
             # Und getrennt davon: kommt die KACHEL zustande? Das ist ein
             # anderer Weg als die Grossansicht (Pillow schreibt eine
