@@ -198,6 +198,13 @@ jobs:
             Write-Host "Qt-JPEG-Modul im Paket: $($jpeg.FullName)"
           }
 
+          # Das fertige Programm sich selbst prüfen lassen: exiftool, JPEG,
+          # RAW, HEIC, HTTPS. Fensterprogramme warten nicht von allein.
+          $lauf = Start-Process $exe -ArgumentList "--selbsttest" -Wait -PassThru `
+                  -RedirectStandardOutput build/selbsttest.txt
+          Get-Content build/selbsttest.txt -Encoding utf8 -ErrorAction SilentlyContinue
+          if ($lauf.ExitCode -ne 0) { throw "Selbsttest fehlgeschlagen ($($lauf.ExitCode))" }
+
           $groesse = [math]::Round((Get-ChildItem dist/Wimmich -Recurse |
                      Measure-Object -Property Length -Sum).Sum / 1MB, 1)
           Write-Host "Paketgroesse: $groesse MB"

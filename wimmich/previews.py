@@ -23,10 +23,10 @@ import threading
 from collections import OrderedDict
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, pyqtSignal
-from PyQt6.QtGui import QImage
+from PyQt6.QtGui import QImage, QImageReader
 
-from . import drehmarke
-from .config import is_raw
+from . import drehmarke, farbe
+from .config import HEIF_EXTS, is_raw
 
 try:
     import rawpy
@@ -43,6 +43,9 @@ except ImportError:  # pragma: no cover
 
 SCREEN_EDGE = 2560          # längste Kante der Bildschirm-Ebene
 
+# Ab Werk hört Qt bei 256 MB auf, das sind 64 Megapixel.
+QImageReader.setAllocationLimit(4096)
+
 
 # -- Qt-Bildformate ----------------------------------------------------
 #
@@ -55,7 +58,6 @@ SCREEN_EDGE = 2560          # längste Kante der Bildschirm-Ebene
 def qt_formate() -> list[str]:
     """Bildformate, die Qt in DIESER Installation lesen kann."""
     try:
-        from PyQt6.QtGui import QImageReader
         return sorted({bytes(f).decode("ascii", "replace").lower()
                        for f in QImageReader.supportedImageFormats()})
     except Exception:
@@ -235,12 +237,14 @@ def decode(path: str, max_edge: int | None = None) -> QImage | None:
     die Datei tatsächlich entwickelt.
     """
     image = QImage()
+    profil = b""
 
     if is_raw(path):
         data = _embedded_bytes(path)
         marke = 1
         if data:
             image = lade_qimage_aus_bytes(data)
+            profil = farbe.profil_aus(io.BytesIO(data))
             marke = drehmarke.fuer_raw_vorschau(
                 path, image.width(), image.height(),
                 drehmarke.marke_der_vorschau(data))
@@ -251,7 +255,11 @@ def decode(path: str, max_edge: int | None = None) -> QImage | None:
             # Entwickelte Bilder stehen schon aufrecht
             return _scaled(image, max_edge)
     else:
-        image.load(path)
+        # HEIC immer über Pillow: Qt kann es nur auf dem Mac, und dort ist
+        # nicht gesagt, wer von beiden die Drehung schon angewandt hat.
+        if os.path.splitext(path)[1].lower() not in HEIF_EXTS:
+            image.load(path)
+        profil = farbe.profil_aus(path)
         marke = read_orientation(path)
         if image.isNull():
             # Pillow kann mehr als Qt. TIFF richtet es beim Laden schon
@@ -263,7 +271,8 @@ def decode(path: str, max_edge: int | None = None) -> QImage | None:
         return None
 
     image = _apply_orientation(image, marke)
-    return _scaled(image, max_edge)
+    # Erst verkleinern, dann umrechnen: das spart bei 45 MP das meiste.
+    return farbe.qimage_nach_srgb(_scaled(image, max_edge), profil)
 
 
 def _scaled(image: QImage, max_edge: int | None) -> QImage:

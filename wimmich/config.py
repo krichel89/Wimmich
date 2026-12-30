@@ -30,7 +30,8 @@ RAW_EXTS = {
     ".dng",                  # Adobe / diverse
     ".iiq", ".3fr", ".fff",  # Phase One / Hasselblad
 }
-BITMAP_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif"}
+HEIF_EXTS = {".heic", ".heif"}
+BITMAP_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"} | HEIF_EXTS
 IMAGE_EXTS = RAW_EXTS | BITMAP_EXTS
 
 
@@ -276,7 +277,10 @@ class Config:
             except OSError:
                 pass          # ohne Sicherung geht es auch
         tmp = CONFIG_PATH.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as datei:
+        # Von Anfang an nur für mich, nicht erst nach dem Schreiben
+        tmp.unlink(missing_ok=True)
+        griff = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(griff, "w", encoding="utf-8") as datei:
             datei.write(json.dumps(self._data, indent=2, ensure_ascii=False))
             datei.flush()
             os.fsync(datei.fileno())    # sonst nach Stromausfall leer

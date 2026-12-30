@@ -303,6 +303,11 @@ class ExifTool:
         der Aufruf wiederholt. Früher blieb der tote Prozess stehen, und
         bis zum Neustart des Programms scheiterte jeder weitere Aufruf.
         """
+        if any("\n" in a or "\r" in a for a in args):
+            # exiftool liest hier ein Argument je Zeile. Ein Zeilenumbruch
+            # im Dateinamen (auf dem Mac erlaubt) würde zu eigenen
+            # Befehlen, und die träfen auch die übrigen Dateien.
+            raise ExifToolError("Zeilenumbruch im Dateinamen")
         try:
             return self._execute(args)
         except ExifToolZeitgrenze:
@@ -407,6 +412,7 @@ class ExifTool:
 
     def read_batch(self, paths: list[str]) -> dict[str, dict]:
         """Liest die Tags mehrerer Dateien auf einmal."""
+        paths = [p for p in paths if "\n" not in p and "\r" not in p]
         if not paths:
             return {}
         raw = self.execute(_READ_ARGS + list(paths))

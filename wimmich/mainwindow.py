@@ -14,8 +14,8 @@ import time
 from pathlib import Path
 
 from PyQt6.QtCore import (
-    QEvent, QFileSystemWatcher, QPoint, QSize, Qt, QThread, QThreadPool, QTimer,
-    pyqtSignal,
+    QEvent, QFileSystemWatcher, QItemSelection, QItemSelectionModel,
+    QPoint, QSize, Qt, QThread, QThreadPool, QTimer, pyqtSignal,
 )
 from PyQt6.QtGui import (
     QAction, QBrush, QColor, QIcon, QKeySequence, QPainter,
@@ -33,7 +33,7 @@ from PyQt6.QtWidgets import (
 from . import (APP_NAME, LICENSE_SHORT, __version__, crashlog, drehmarke, marks,
                previews, retouch, theme, thumbs)
 from .config import Config, DB_PATH, ensure_dirs, find_exiftool
-from .db import Database
+from .db import SUCHGRENZE, Database
 from .exif import ExifTool, ExifToolError, read_fast
 from .immich import ImmichError
 from .models import PhotoDelegate, PhotoModel
@@ -50,7 +50,7 @@ from .edits import (
     array_to_qimage, downscale, qimage_to_array,
 )
 from .previews import decode as decode_image
-from .export import ExportDialog, ExportWorker
+from .export import ExportDialog, ExportWorker, schreibe_bild
 from .masse import MasseWorker
 from .warte import Sanduhr
 from .verschieben import (
@@ -211,6 +211,12 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._verschiebe_worker: DateienWorker | OrdnerWorker | None = None
         self._verschiebe_nachgezogen = 0
         self._beenden_nach_umzug = False
+        self._schliesst = False
+        self._schliess_takt = QTimer(self)
+        self._schliess_takt.setSingleShot(True)
+        self._schliess_takt.setInterval(200)
+        self._schliess_takt.timeout.connect(self.close)
+        self._geaendert: set[str] = set()    # vom Wächter gemeldete Ordner
         # Pfade unter einem Ordner, der gerade umzieht - vor dem Umzug
         # gemerkt, weil sie danach nicht mehr zu finden waeren.
         self._verschiebe_pfade: list[str] = []
@@ -2042,6 +2048,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             # niemanden aus dem Vollbild werfen - das kommt danach.
             self._ansicht_nachholen = True
             return
+        self._ansicht_nachholen = False
         query = self.search_box.text().strip()
         common = dict(
             min_rating=self._current_min_rating(),
@@ -2054,7 +2061,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         richtung = dict(desc=self.sort_desc_button.isChecked())
 
         if query:
-            rows = self.db.search(query, **common)
+            rows = self.db.search(query, order=self.sort_box.currentData(),
+                                  **richtung, **common)
         elif self._selection is None:
             rows = []
         else:
@@ -2165,6 +2173,10 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             # Die Liste hat sich unter der Lupe verändert - zurück ins Raster
             self._show_grid()
         self._update_status(gezeigt)
+        if query and gezeigt >= SUCHGRENZE:
+            self.statusBar().showMessage(
+                f"Es werden nur {SUCHGRENZE} Treffer gezeigt. Ein weiteres "
+                "Suchwort grenzt ein.", 8000)
 
     def _search_entered(self) -> None:
         """Enter in der Suchleiste: suchen und den Fokus zurückgeben,
@@ -2475,6 +2487,9 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self.grid.setCurrentIndex(index)
             self.grid.scrollTo(index)
         self._update_status(self._gesamt)
+        if self._ansicht_nachholen:
+            self._ansicht_nachholen = False
+            self._ansicht_an_ort_erneuern()
 
     def _grid_doppelklick(self, index) -> None:
         """Doppelklick im Raster: Lupe - ausser bei einem Gesicht.
@@ -2572,6 +2587,11 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         item = self.model.row_data(row)
         if item is None:
             return
+        if self._save_delay.isActive():
+            # Diashow und Doppelklick kommen ohne den Umweg über _go_to
+            # hierher; die letzte Änderung wartete da noch aufs Speichern.
+            self._save_delay.stop()
+            self._save_edits()
         if item.get("_remote"):
             self._load_remote_loupe(row, item)
             return
@@ -3513,7 +3533,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.sync_label.setVisible(True)
 
         self._export_thread = QThread(self)
-        self._export_worker = ExportWorker(auftraege, optionen)
+        self._export_worker = ExportWorker(
+            auftraege, optionen, self.exiftool.executable)
         self._export_worker.moveToThread(self._export_thread)
         self._export_thread.started.connect(self._export_worker.run)
         self._export_worker.fortschritt.connect(self._export_fortschritt)
@@ -3544,7 +3565,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self.sync_label.setText(", ".join(teile))
         self.sync_label.setVisible(True)
 
-        if fehler:
+        if fehler and not self._schliesst:
             QMessageBox.warning(
                 self, "Export mit Fehlern",
                 "Diese Bilder konnten nicht geschrieben werden:\n\n"
@@ -3564,6 +3585,14 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if not target:
             return
 
+        ziel = Path(target)
+        if ziel.exists() and ziel.samefile(source):
+            QMessageBox.warning(
+                self, "Das ist das Original",
+                "Wimmich überschreibt keine Originale. Bitte einen anderen "
+                "Namen wählen.")
+            return
+
         self.statusBar().showMessage("Wird in voller Auflösung gerechnet …")
         self.statusBar().repaint()
         full = decode_image(self._loupe_path, None)
@@ -3572,8 +3601,9 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                                 "Das Bild konnte nicht geladen werden.")
             return
         result = self._stack_edits.apply(qimage_to_array(full))
-        if array_to_qimage(result).save(target, quality=95):
-            self.statusBar().showMessage(f"Gespeichert: {Path(target).name}", 6000)
+        if schreibe_bild(array_to_qimage(result), ziel, 95, source,
+                         self.exiftool):
+            self.statusBar().showMessage(f"Gespeichert: {ziel.name}", 6000)
         else:
             QMessageBox.warning(self, "Fehler",
                                 "Die Datei konnte nicht geschrieben werden.")
@@ -3738,8 +3768,11 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self._step(-1)
             return True
         if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
-            step = 1 if self.in_loupe else self._grid_columns()
-            self._step(step if key == Qt.Key.Key_Down else -step)
+            richtung = 1 if key == Qt.Key.Key_Down else -1
+            if self.in_loupe:
+                self._step(richtung)
+            else:
+                self._reihe_weiter(richtung)
             return True
         if key == Qt.Key.Key_Home:
             self._go_to(0)
@@ -3751,6 +3784,11 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self.model.alles_laden()
             self._go_to(self.model.rowCount() - 1)
             return True
+
+        # Ab hier gelten nur Tasten OHNE Strg bzw. Cmd. Sonst lehnte ein
+        # versehentliches Strg+X das Bild ab, und zwar bis in die Datei.
+        if ctrl:
+            return False
 
         if key == Qt.Key.Key_I:
             self._info_visible = not self._info_visible
@@ -3813,11 +3851,40 @@ class MainWindow(ServerbilderMixin, QMainWindow):
 
     # -- Auswahl und Blättern ------------------------------------------
 
-    def _grid_columns(self) -> int:
-        """Wie viele Kacheln nebeneinander passen - für hoch/runter."""
-        delegate = self.grid.itemDelegate()
-        width = delegate.sizeHint(None, None).width() if delegate else 190
-        return max(1, self.grid.viewport().width() // max(width + 6, 1))
+    def _reihe_weiter(self, richtung: int) -> None:
+        """Eine Rasterreihe hoch oder runter, zur nächstliegenden Kachel.
+
+        Eine feste Spaltenzahl gibt es im dichten Raster nicht, jede
+        Kachel ist anders breit. Also zählt, was darüber oder darunter
+        wirklich steht.
+        """
+        rows = self._current_rows()
+        if not rows:
+            self._go_to(0)
+            return
+        start = rows[-1]
+        von = self.grid.visualRect(self.model.index(start, 0))
+        ziel, reihe, abstand = -1, None, 0
+        row = start + richtung
+        while row >= 0:
+            if row >= self.model.rowCount():
+                if not self.model.canFetchMore():
+                    break
+                self.model.fetchMore()
+                continue
+            if not self.model.is_header(row):
+                hier = self.grid.visualRect(self.model.index(row, 0))
+                if reihe is None and hier.top() != von.top():
+                    reihe = hier.top()
+                if reihe is not None:
+                    if hier.top() != reihe:
+                        break
+                    weit = abs(hier.center().x() - von.center().x())
+                    if ziel < 0 or weit < abstand:
+                        ziel, abstand = row, weit
+            row += richtung
+        if ziel >= 0:
+            self._go_to(ziel)
 
     def _current_rows(self) -> list[int]:
         if self.in_loupe:
@@ -3890,7 +3957,15 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             f"{LICENSE_SHORT} — ohne jede Gewährleistung.<br><br>"
             "Copyright (C) 2026 Harald Krichel")
 
-    def _rescan(self) -> None:
+    def _rescan(self, nur: list[str] | None = None) -> None:
+        """Einlesen. nur = diese Ordner statt aller Bibliotheken.
+
+        Den Teil nutzt der Ordnerwächter: schon ein Stern in einem JPEG
+        ist eine Änderung, und dafür lief bis 0.4.7 jedes Mal der ganze
+        Bestand durch.
+        """
+        if self._schliesst:
+            return
         if self._scan_thread is not None:
             self.statusBar().showMessage("Es läuft bereits ein Durchlauf", 3000)
             return
@@ -3906,6 +3981,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if not roots:
             self._first_run_hint()
             return
+        if nur:
+            roots = nur
 
         thread = QThread(self)
         worker = ScanWorker(DB_PATH, self.exiftool.executable,
@@ -4031,30 +4108,54 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             self._auto_sync()
 
     def _ansicht_an_ort_erneuern(self) -> None:
-        """Neu laden, ohne den Anwender an den Anfang zu werfen."""
-        if self._vollbild_an:
-            self._refresh_view()        # wird dort nachgeholt
+        """Neu laden, ohne dass jemand etwas davon merkt.
+
+        Abgleich und Ordnerwächter laufen von selbst an, also mitten in
+        der Arbeit. In der Lupe wartet das Neuladen, bis das Raster wieder
+        zu sehen ist: Ausschnitt, Werkzeug und Regler bleiben unberührt.
+        Im Raster bleiben Auswahl und Ausschnitt.
+        """
+        if self._vollbild_an or self.in_loupe:
+            self._ansicht_nachholen = True
             return
-        lupe = self.in_loupe
-        if lupe:
-            pfad = (self.model.row_data(self._loupe_row) or {}).get("path")
-        else:
-            index = self.grid.currentIndex()
-            pfad = ((self.model.row_data(index.row()) or {}).get("path")
-                    if index.isValid() else None)
-        if lupe:
-            self._save_edits()
+        gewaehlt = {self._bildkennung(i.row())
+                    for i in self.grid.selectedIndexes()}
+        aktuell = self.grid.currentIndex()
+        kennung = self._bildkennung(aktuell.row()) if aktuell.isValid() else None
+        leiste = self.grid.verticalScrollBar()
+        stand, zeilen = leiste.value(), self.model.rowCount()
         self._refresh_view()
-        zeile = self._zeile_mit_pfad(pfad) if pfad else -1
-        if zeile < 0:
-            return
-        if lupe:
-            self._show_loupe(zeile)
-        else:
-            self._go_to(zeile)
+        while self.model.rowCount() < zeilen and self.model.canFetchMore():
+            self.model.fetchMore()
+
+        auswahl = QItemSelection()
+        for row in range(self.model.rowCount()):
+            hier = self._bildkennung(row)
+            if hier is None:
+                continue
+            index = self.model.index(row, 0)
+            if hier in gewaehlt:
+                auswahl.select(index, index)
+            if hier == kennung:
+                self.grid.selectionModel().setCurrentIndex(
+                    index, QItemSelectionModel.SelectionFlag.NoUpdate)
+        self.grid.selectionModel().select(
+            auswahl, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        self.grid.doItemsLayout()
+        leiste.setValue(stand)
+
+    def _bildkennung(self, row: int) -> tuple | None:
+        """Woran ein Bild nach dem Neuladen wiederzuerkennen ist."""
+        item = self.model.row_data(row) or {}
+        if item.get("path"):
+            return ("datei", item["path"])
+        nummer = item.get("immich_id") or item.get("person_id")
+        return ("server", item.get("server", ""), nummer) if nummer else None
 
     def _scan_failed(self, message: str) -> None:
         self._teardown_scan()
+        if self._schliesst:
+            return
         QMessageBox.critical(self, "Einlesen fehlgeschlagen", message)
 
     def _teardown_scan(self) -> None:
@@ -4088,6 +4189,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         # Adresse, Schlüssel und Rechte gehören in den Servereintrag,
         # nicht in die alten Einzelschlüssel.
         dialog.server_uebernehmen(self.config)
+        remote_thumbs.clients_vergessen()
 
         # Entfernte Ordner aus dem Index werfen. Die Dateien bleiben liegen.
         entfernt = 0
@@ -4170,6 +4272,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
     def _folder_changed(self, path: str) -> None:
         """Meldung des Wächters - erst einmal nur merken."""
         self._dirty = True
+        self._geaendert.add(str(Path(path)))
         self._watch_delay.start()      # sammelt weitere Meldungen ein
 
     def _changed_settled(self) -> None:
@@ -4187,7 +4290,34 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         self._sync_after_scan = False
         self._sync_after_scan = any(k.auto for k in
                                     self.config.sichtbare_server())
-        self._rescan()
+        geaendert, self._geaendert = self._geaendert, set()
+        self._neue_ordner_ueberwachen(geaendert)
+        self._rescan(_oberste(geaendert))
+
+    def _neue_ordner_ueberwachen(self, ordner) -> None:
+        """Unterordner, die seit dem Start dazugekommen sind, mitnehmen.
+
+        Der Wächter meldet nur Ordner, die er kennt. Bilder, die langsam
+        in einen neuen Ordner kopiert wurden, bemerkte Wimmich sonst erst
+        beim nächsten Neu-Einlesen.
+        """
+        bekannt = set(self._watcher.directories())
+        stapel, neue = list(ordner), []
+        while stapel and len(bekannt) + len(neue) < 400:
+            hier = stapel.pop()
+            try:
+                with os.scandir(hier) as eintraege:
+                    unter = [e.path for e in eintraege
+                             if e.is_dir(follow_symlinks=False)
+                             and not ordner_uebergehen(e.name)
+                             and not self.config.is_excluded(e.path)]
+            except OSError:
+                continue
+            frisch = [u for u in unter if u not in bekannt]
+            neue += frisch
+            stapel += frisch
+        if neue:
+            self._watcher.addPaths(neue)
 
     def _show_diagnose(self) -> None:
         """Sagt, woran es hängt, statt raten zu lassen.
@@ -4260,7 +4390,8 @@ class MainWindow(ServerbilderMixin, QMainWindow):
             # (Album ohne hochgeladene Bilder). Dann wird trotzdem eine
             # echte lokale Datei geprueft - irgendeine aus dem Index.
             try:
-                treffer = self.db.all_photos(self.config.libraries)[:1]
+                zeiger = self.db.all_photos_cursor(self.config.libraries)
+                treffer = zeiger.fetchmany(1) if zeiger is not None else []
                 if treffer:
                     item = dict(treffer[0])
                     aus_datenbank = True
@@ -4329,7 +4460,9 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if server_zeilen:
             erste = next((self.model.row_data(r) for r in self.model.photo_rows()
                           if (self.model.row_data(r) or {}).get("_remote")), None)
-            client = self.model.client_fuer(self._serverkennung())
+            # Der Client des SERVERS, von dem das Bild stammt
+            kennung = (erste or {}).get("server") or self._serverkennung()
+            client = self.model.client_fuer(kennung)
             zeile("Immich-Client",
                   "vom Fenster" if client is not None else "keiner - wird bei Bedarf gebaut")
             if erste:
@@ -4350,7 +4483,7 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                           _html_escape(remote_thumbs.letzte_meldung() or "ohne Angabe"))
                 # Welcher der vier Wege was geantwortet hat - genau das
                 # entscheidet bei einem aelteren Server.
-                aktiv = client or getattr(remote_thumbs, "_ersatz_client", None)
+                aktiv = client or remote_thumbs.ersatz_client(kennung)
                 versuche = getattr(aktiv, "letzte_vorschauversuche", []) if aktiv else []
                 for eintrag in versuche:
                     zeile("", _html_escape(eintrag))
@@ -4388,6 +4521,21 @@ class MainWindow(ServerbilderMixin, QMainWindow):
                 and not self.isFullScreen() and self._vollbild_an):
             QTimer.singleShot(0, self._vollbild_schliessen)
 
+    def _faeden_beenden(self) -> bool:
+        """Einlesen, Abgleich und Export abbrechen. True: es läuft noch was."""
+        self._schliesst = True
+        self._sync_after_scan = False
+        self._watch_delay.stop()
+        if self._scan_worker is not None:
+            self._scan_worker.cancel()
+        if self._sync_worker is not None:
+            self._sync_quiet = True          # kein Fenster mehr aufmachen
+            self._sync_worker.cancel()
+        if self._export_worker is not None:
+            self._export_worker.abbrechen()
+        return any(faden is not None for faden in (
+            self._scan_thread, self._sync_thread, self._export_thread))
+
     def closeEvent(self, event) -> None:
         if self._verschiebe_thread is not None:
             # Erst zu Ende bringen, dann schließen. Vorher wartete das
@@ -4404,15 +4552,20 @@ class MainWindow(ServerbilderMixin, QMainWindow):
         if self._save_delay.isActive():
             self._save_delay.stop()
             self._save_edits()
-        if self._scan_worker is not None:
-            self._scan_worker.cancel()
+        if self._faeden_beenden():
+            # Früher wurde höchstens 5 s gewartet und dann abgeräumt. Lief
+            # der Faden noch, riss er das Programm beim Beenden mit.
+            self.sync_label.setText("Laufendes wird beendet, dann schließt "
+                                    "Wimmich.")
+            self.sync_label.setVisible(True)
+            self._schliess_takt.start()
+            event.ignore()
+            return
         self._sync_timer.stop()
         self._diashow_timer.stop()
         self._watch_delay.stop()
         self._masse_speichern.stop()
         self._masse_sichern()
-        if self._sync_worker is not None:
-            self._sync_worker.cancel()
         # Ein laufender Stapel-Export muss enden, bevor das Fenster
         # abgeraeumt wird - sonst meldet sich der Faden ins Leere.
         if self._masse_worker is not None:
@@ -4459,6 +4612,15 @@ def _kuerzel(taste: str, mac_zusatz: str = "") -> list[QKeySequence]:
     return [QKeySequence(t) for t in (mac_zusatz, taste) if t]
 
 
+def _oberste(ordner) -> list[str]:
+    """Nur die obersten: was in einem anderen liegt, läuft dort mit."""
+    ergebnis: list[str] = []
+    for pfad in sorted(ordner, key=len):
+        if not any(liegt_darin(Path(o), Path(pfad)) for o in ergebnis):
+            ergebnis.append(pfad)
+    return ergebnis
+
+
 def _has_subfolders(path: Path) -> bool:
     """Schneller Blick, ob ein Ordner echte Unterordner hat - fuer den
     Aufklapppfeil im Baum: der soll nur erscheinen, wenn es etwas zum
@@ -4490,13 +4652,16 @@ def _sortschluessel_fuer(sortierung: str):
     """Womit wird verglichen, wenn Serverbilder eingefaedelt werden?
 
     Muss zu der Sortierung passen, die die Datenbank benutzt - sonst
-    landen die Serverbilder an der falschen Stelle. Fuer Sortierungen,
-    die ein Serverbild gar nicht kennt (Ordner, Bewertung, Datei-
-    aenderung), wird das Aufnahmedatum genommen; das ist das Einzige,
-    was beide Seiten sicher haben.
+    landen die Serverbilder an der falschen Stelle. Ordner, Bewertung
+    und Dateiaenderung kennt ein Serverbild gar nicht: dort stehen alle
+    am Ende beisammen (None). Bis 0.4.7 wurden sie nach Aufnahmedatum
+    dazwischengestreut und zerrissen jeden Ordner in viele Stuecke.
     """
     if sortierung == "filename":
-        return lambda item: str(item.get("filename") or "").lower()
+        # Ohne lower(): die Datenbank vergleicht auch genau
+        return lambda item: str(item.get("filename") or "")
+    if sortierung in ("folder", "rating", "mtime"):
+        return None
     return lambda item: str(item.get("taken_at") or "")
 
 

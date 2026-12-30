@@ -1,4 +1,4 @@
-# Wimmich 0.4.7
+# Wimmich 0.4.9
 
 Lokale Fotoverwaltung als Picasa-Ersatz. Etappe 1: Ordnerbaum, Rasteransicht,
 Vollbild, Bewertungen, Suche über den Index, RAW+JPG als Stapel.
@@ -38,6 +38,75 @@ GPL v3.
 
 **0.3.14:** Metadaten und Vorschauen deutlich schneller, Filterleiste
 mit Sternen und Farben, Diagnosefenster.
+
+## HEIC (0.4.9)
+
+Bilder im Format HEIC und HEIF, etwa vom iPhone, erscheinen jetzt in
+Raster und Lupe und lassen sich bearbeiten und exportieren. Vorher
+standen sie nur mit leerer Kachel im Bestand. Das übernimmt `pillow-heif`
+(BSD-Lizenz) mit libheif, libde265 (LGPL) und x265 (GPL). Der Selbsttest
+liest dafür ein kleines HEIC-Bild, seit 0.4.9 auch beim Windows-Bau.
+
+## Durchsicht (0.4.8)
+
+Zweite Durchsicht des ganzen Quelltexts. Jeder Fehler wurde vor der
+Behebung nachgestellt, unter Linux gegen einen nachgebauten Immich-Server.
+
+**Abgleich**
+
+- War ein Laufwerk beim Abgleich getrennt oder eine Datei gesperrt, galt
+  sie als erledigt und kam nie auf den Server. Jetzt kommt sie beim
+  nächsten Mal dran; die früher übergangenen holt Wimmich von selbst nach.
+- Antwortete statt Immich eine Wartungs- oder Anmeldeseite, räumte der
+  Abgleich Alben und Serverbilder aus dem Index und fragte ohne Ende
+  weiter. Jetzt bricht er mit einer Meldung ab. Auch ein Upload ohne
+  Bestätigung gilt nicht mehr als angekommen.
+- Wer ein Bild in ein Album legte, machte damit eine Umbenennung des
+  Albums in Immich rückgängig.
+- Was während des Abgleichs an einem Album geändert wurde, ging verloren.
+
+**Anzeige und Export**
+
+- Farbprofile zählen jetzt: Bilder in Adobe RGB oder Display P3 waren zu
+  flau, auch solche, bei denen die Kamera Adobe RGB nur in den Exif-Daten
+  vermerkt. Schon vorhandene Kacheln solcher Bilder werden erst nach
+  „Vorschau-Cache leeren" neu gerechnet.
+- Exportierte Bilder sind sRGB mit Profil und behalten Urheber, Copyright,
+  Aufnahmedatum, Kameradaten, Titel, Beschreibung und Stichwörter. Ort
+  (GPS) und Seriennummern bleiben draußen.
+- „Als Datei speichern" weigert sich, das Original zu überschreiben.
+- Bilder über 179 Megapixel (Panoramen) blieben leer.
+
+**Bedienung**
+
+- Pfeil hoch und runter im Raster taten nichts.
+- Ein Abgleich im Hintergrund warf aus der Lupe und löschte im Raster die
+  Auswahl. Jetzt bleibt alles stehen; in der Lupe wird erst beim
+  Zurückgehen ins Raster neu geladen.
+- Strg+X lehnte das Bild ab, Strg+1 bis 5 bewertete es, bis in die Datei.
+- Die Diashow verlor die letzte Bearbeitung, wenn sie gleich danach kam.
+- „Alle Fotos" nach Ordner: Serverbilder zerrissen die Ordner in viele
+  Stücke. Sie stehen jetzt am Ende, ebenso bei Bewertung und Änderung.
+- Die Suche beachtet Sortierung und Richtung und sagt es, wenn sie bei
+  5000 Treffern aufhört.
+- Ein Stapel ohne RAW heißt nicht mehr „RAW+JPG".
+
+**Tempo und Stabilität**
+
+- Der Ordnerwächter liest nur noch den geänderten Ordner ein statt des
+  ganzen Bestands (20 000 Bilder auf schneller Platte: 7 statt 295 ms).
+  Auch Unterordner, die im Betrieb dazukommen, werden überwacht.
+- Schließen bei laufendem Abgleich oder Export wartet, bis der Faden
+  wirklich steht; ein Upload wird dafür mittendrin abgebrochen.
+- Zwei Fäden an derselben Kachel nahmen sich die Datei weg.
+
+**Sicherheit**
+
+- Ein Zeilenumbruch im Dateinamen (auf dem Mac möglich) konnte exiftool
+  fremde Befehle unterschieben, auch für andere Dateien.
+- Anführungszeichen im Dateinamen brachten den Upload durcheinander.
+- Die Datei mit dem Immich-Schlüssel ist schon beim Schreiben nur für den
+  eigenen Benutzer lesbar, nicht erst danach.
 
 ## Drehangaben und Sanduhr (0.4.7)
 
@@ -691,12 +760,6 @@ Stelle, und er wandert nicht, wenn der Zuschnitt später geändert wird.
   Kanäle unterschiedlich weit geschrumpft sind. Dazu auf Wunsch eine
   Grauwelt-Korrektur und eine Spur Sättigung. „Stärke vorschlagen"
   schätzt aus dem genutzten Tonwertumfang.
-
-### Bekannte Grenze
-
-Die Kacheln im Raster zeigen das **unbearbeitete** Bild; nur das ✎ weist
-auf gespeicherte Schritte hin. Die Vorschauen im Cache stammen aus der
-Originaldatei und werden nicht neu gerechnet.
 
 ### Warum die Regler sofort reagieren
 

@@ -25,11 +25,22 @@ from PIL import Image
 from .config import is_raw
 
 try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    HAVE_HEIF = True
+except ImportError:  # pragma: no cover
+    HAVE_HEIF = False
+
+try:
     import rawpy
     HAVE_RAWPY = True
 except ImportError:  # pragma: no cover
     rawpy = None
     HAVE_RAWPY = False
+
+# Pillow lehnt sonst alles über rund 179 Millionen Bildpunkte ab, also auch
+# große Panoramen. Ganz ohne Grenze wäre eine kaputte Datei gefährlich.
+Image.MAX_IMAGE_PIXELS = 500_000_000
 
 MARKE = 274
 VIERTEL = (5, 6, 7, 8)

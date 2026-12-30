@@ -8,11 +8,12 @@ tatsächlich entwickelt.
 from __future__ import annotations
 
 import hashlib
+import threading
 from pathlib import Path
 
 from PIL import Image
 
-from . import drehmarke
+from . import drehmarke, farbe
 from .config import THUMB_DIR, is_raw
 
 try:  # rawpy ist optional - ohne rawpy geht nur die eingebettete Vorschau
@@ -74,11 +75,13 @@ def get_thumbnail(path: str, mtime: float, filesize: int, edge: int = 256,
             image = image.convert("RGB")
         if steps:
             image = _bearbeitet(image, steps)
-        tmp = dest.with_suffix(".tmp.jpg")
+        # Je Faden ein eigener Name: zwei Fäden an derselben Kachel nahmen
+        # sich sonst gegenseitig die Datei weg.
+        tmp = dest.with_suffix(f".{threading.get_ident()}.tmp.jpg")
         image.save(tmp, "JPEG", quality=85, optimize=True)
         tmp.replace(dest)
     except Exception:
-        return None
+        return dest if dest.exists() else None
     finally:
         image.close()
     return dest
@@ -122,12 +125,15 @@ def _load_for_thumb(path: str, edge: int, exiftool) -> Image.Image | None:
         # ERST laden, dann fragen: TIFF richtet Pillow beim Laden selbst
         # auf und nimmt die Marke weg.
         bild.load()
-        return drehmarke.aufrichten(bild, drehmarke.aus_bild(bild))
+        fertig = drehmarke.aufrichten(bild, drehmarke.aus_bild(bild))
+        return farbe.bild_nach_srgb(fertig, farbe.profil_von(bild))
 
     embedded = _embedded_preview(path, edge, exiftool)
     if embedded is not None:
-        return drehmarke.aufrichten(embedded, drehmarke.fuer_raw_vorschau(
-            path, *embedded.size, drehmarke.aus_bild(embedded)))
+        profil = farbe.profil_von(embedded)
+        return farbe.bild_nach_srgb(
+            drehmarke.aufrichten(embedded, drehmarke.fuer_raw_vorschau(
+                path, *embedded.size, drehmarke.aus_bild(embedded))), profil)
     return load_raw_full(path, half_size=True)
 
 

@@ -24,7 +24,7 @@ from pathlib import Path
 from PyQt6.QtCore import QObject, pyqtSignal, pyqtSlot
 
 from .config import DB_PATH, Serverkonto
-from .db import Database
+from .db import NAME_GEAENDERT, Database
 from .immich import (ImmichClient, ImmichError, SyncResult, file_checksum,
                      ist_dauerhafter_fehler)
 
@@ -135,6 +135,7 @@ class SyncWorker(QObject):
     def _ein_server(self, konto: Serverkonto, result: SyncResult) -> None:
         """Der bisherige Ablauf - jetzt für genau einen Server."""
         client = ImmichClient(konto.url, konto.key)
+        client.abgebrochen = lambda: self._cancel
         info = client.connect()
         self._report(
             f"Verbunden mit Immich {info.version or '?'}"
@@ -172,6 +173,18 @@ class SyncWorker(QObject):
             self._report("keinem Ordner zugeordnet — nichts hochzuladen",
                          0, 0, force=True)
             return
+        # Ein Ordner, der gerade fehlt (Netzlaufwerk, Karte), wird NICHT
+        # versucht: jede Datei darin scheiterte einzeln.
+        alle, roots = roots, [r for r in roots if Path(r).is_dir()]
+        for fehlt in alle:
+            if fehlt not in roots:
+                result.errors.append(f"{fehlt}: Ordner nicht erreichbar, "
+                                     "beim nächsten Abgleich wieder")
+        if not roots:
+            self._report("Ordner nicht erreichbar — nichts hochgeladen",
+                         0, 0, force=True)
+            return
+        self._db.lesefehler_freigeben(self._server)
         offen = self._db.unsynced_count(self._server, roots)
         if not offen:
             self._report("Alle Bilder sind bereits zugeordnet", 0, 0, force=True)
@@ -208,9 +221,14 @@ class SyncWorker(QObject):
                     except OSError as exc:
                         result.failed += 1
                         result.errors.append(f"{row['filename']}: {exc}")
-                        # Damit die Schleife nicht ewig dieselbe Datei zieht
-                        self._db.set_immich(row["path"], self._server, "", None)
-                        self._db.commit()
+                        # Nur für DIESEN Lauf zurückstellen. Bis 0.4.7
+                        # galt eine unlesbare Datei als abgeglichen: war
+                        # das Laufwerk getrennt, kam sie nie auf den Server.
+                        self._zurueckgestellt.add(row["id"])
+                        if not any(Path(r).is_dir() for r in roots):
+                            result.errors.append(
+                                "Ordner nicht mehr erreichbar — abgebrochen.")
+                            return
                         continue
                     self._db.set_checksum(row["id"], checksum)
                     # SOFORT festschreiben. Sonst bliebe die Datenbank
@@ -232,9 +250,15 @@ class SyncWorker(QObject):
 
             # Erst alles erledigen, was ohne Netz geht
             hochzuladen: list[str] = []
-            for key, asset_id in known.items():
+            for key in by_id:
                 if self._cancel:
                     break
+                if key not in known:
+                    # Der Server hat dazu nichts gesagt. Ohne das hier käme
+                    # dieselbe Datei sofort wieder dran, ohne Ende.
+                    self._zurueckgestellt.add(int(key))
+                    continue
+                asset_id = known[key]
                 row = by_id[key]
                 if asset_id:
                     self._db.set_immich(row["path"], self._server, asset_id,
@@ -425,6 +449,8 @@ class SyncWorker(QObject):
                 return
             album_id = album["id"]
             immich_id = album["immich_id"] or ""
+            # Was Harald AB JETZT am Album ändert, ist noch nicht geschoben
+            stand = time.time()
             zugeordnet = self._album_kennungen(album_id, entfernt=False)
             entfernt = self._album_kennungen(album_id, entfernt=True)
             vollstaendig = not self._album_wartet(album_id)
@@ -439,8 +465,9 @@ class SyncWorker(QObject):
                     self._report(f"Album angelegt: {album['name']}",
                                  index, len(offen), force=True)
                 else:
-                    if album["dirty"]:
+                    if album["dirty"] & NAME_GEAENDERT:
                         client.rename_album(immich_id, album["name"])
+                        self._db.album_name_geschoben(album_id, album["name"])
                     bekannt = set(self._db.album_asset_ids(album_id))
                     neu = sorted(zugeordnet - bekannt)
                     if neu:
@@ -458,7 +485,8 @@ class SyncWorker(QObject):
             self._db.set_album_assets(
                 album_id, sorted((bekannt | zugeordnet) - entfernt))
             if vollstaendig:
-                self._db.album_sauber(album_id, immich_id)
+                self._db.album_sauber(album_id, immich_id, stand,
+                                      album["name"])
             else:
                 # Es fehlen noch Uploads - Kennung merken, Rest bleibt offen
                 self._db.set_album_immich(album_id, immich_id)

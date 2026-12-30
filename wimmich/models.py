@@ -1036,6 +1036,8 @@ def _stack_label(item: dict) -> str:
     """Abzeichen oben rechts auf der Kachel."""
     count = int(item.get("stack_count") or 1)
     if count > 1:
+        if not item.get("stack_has_raw"):
+            return f"{count} Dateien"
         return "RAW+JPG" if count == 2 else f"RAW+{count - 1}"
     return "RAW" if item.get("is_raw") else ""
 

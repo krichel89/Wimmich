@@ -3,7 +3,9 @@
 # Linux durchliefen. Ohne Deckel kann jede beliebige Veröffentlichung
 # einen Build über Nacht kippen, der gestern noch lief.
 PyQt6>=6.6,<7
-Pillow>=10.0,<12
+Pillow>=11.1,<12
+# HEIC vom iPhone. Ab 1.9 verlangt es Pillow 13, daher der Deckel.
+pillow-heif>=1.3,<1.9
 rawpy>=0.19,<0.26
 numpy>=1.24,<3
 # Nur Mac: HTTPS-Zertifikate aus dem Schlüsselbund (siehe plattform.py)

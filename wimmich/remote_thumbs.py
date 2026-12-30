@@ -95,6 +95,18 @@ def letzte_meldung() -> str:
     return _letzte_meldung
 
 
+def ersatz_client(server: str):
+    """Selbst gebauter Client dieses Servers, falls es einen gibt."""
+    return _ersatz_clients.get(server)
+
+
+def clients_vergessen() -> None:
+    """Nach geänderten Einstellungen: der alte Schlüssel gilt nicht mehr."""
+    with _client_sperre:
+        _ersatz_clients.clear()
+    _tot_bis.clear()
+
+
 def _client_bei_bedarf(server: str):
     """Eigener Client, falls das Fenster keinen mitgibt.
 

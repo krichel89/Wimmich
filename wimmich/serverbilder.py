@@ -1334,6 +1334,8 @@ class ServerbilderMixin:
         """quiet=True: der laufende Abgleich. Meldet sich nur in der
         Statuszeile und öffnet bei Fehlern kein Fenster - sonst würde
         ein kurz nicht erreichbarer Server alle 15 Minuten stören."""
+        if self._schliesst:
+            return
         if self._sync_thread is not None:
             if not quiet:
                 self.statusBar().showMessage("Der Abgleich läuft bereits", 3000)
@@ -1386,8 +1388,10 @@ class ServerbilderMixin:
 
     def _sync_finished(self, result) -> None:
         self._teardown_sync()
+        if self._schliesst:
+            return
         self._reload_immich_tree()
-        self._refresh_view()
+        self._ansicht_an_ort_erneuern()
         self._update_status()
 
         parts = [f"{result.checked} geprüft"]
@@ -1414,7 +1418,7 @@ class ServerbilderMixin:
             # Auch im stillen Modus darf ein dauerhaft scheiternder Abgleich
             # nicht spurlos bleiben - sonst laeuft er wochenlang ins Leere.
             self.statusBar().showMessage(
-                f"Abgleich mit {result.failed} Fehlern: {result.errors[0]}", 15000)
+                f"Abgleich mit Fehlern: {result.errors[0]}", 15000)
 
     def _sync_failed(self, message: str) -> None:
         quiet = self._sync_quiet

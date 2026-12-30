@@ -20,6 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtGui import QColorSpace, QImage
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFormLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox,
@@ -27,7 +28,9 @@ from PyQt6.QtWidgets import (
 )
 
 from . import crashlog
+from .config import is_raw
 from .edits import EditStack, array_to_qimage, qimage_to_array
+from .exif import ExifTool, ExifToolError
 from .previews import decode as decode_image
 
 # Längste Kante, wenn verkleinert wird. Die Werte decken die üblichen
@@ -182,8 +185,11 @@ class ExportWorker(QObject):
     fertig = pyqtSignal(int, int, list)         # geschrieben, übersprungen, Fehler
 
     def __init__(self, auftraege: list[tuple[str, str | None]],
-                 optionen: ExportOptionen) -> None:
+                 optionen: ExportOptionen,
+                 exiftool_pfad: str | None = None) -> None:
         super().__init__()
+        # Eigener Prozess: der des Fensters soll nicht warten müssen
+        self._exiftool = ExifTool(exiftool_pfad)
         self._auftraege = auftraege
         self._optionen = optionen
         self._abbruch = False
@@ -218,6 +224,7 @@ class ExportWorker(QObject):
                 crashlog.protokolliere("Stapel-Export")
                 fehler.append(f"{quelle.name}: {exc}")
 
+        self._exiftool.stop()
         self.fortschritt.emit("", gesamt, gesamt)
         self.fertig.emit(geschrieben, uebersprungen, fehler)
 
@@ -241,6 +248,52 @@ class ExportWorker(QObject):
                         nummer if opt.nummerieren else None)
         ziel = freier_name(opt.ziel / name)
         qualitaet = opt.qualitaet if opt.endung == "jpg" else -1
-        if not bild.save(str(ziel), None, qualitaet):
+        if not schreibe_bild(bild, ziel, qualitaet, quelle, self._exiftool):
             raise ExportFehler("konnte nicht geschrieben werden")
         return 1
+
+
+# Was aus dem Original mitgeht. Bewusst NICHT dabei: Ort (GPS) und
+# Seriennummern - exportiert wird meist, um etwas aus der Hand zu geben.
+_MITNEHMEN = [
+    "-EXIF:Artist", "-EXIF:Copyright", "-EXIF:ImageDescription",
+    "-EXIF:Make", "-EXIF:Model", "-EXIF:LensModel",
+    "-EXIF:DateTimeOriginal", "-EXIF:CreateDate", "-EXIF:OffsetTimeOriginal",
+    "-EXIF:ExposureTime", "-EXIF:FNumber", "-EXIF:ISO", "-EXIF:FocalLength",
+    "-IPTC:By-line", "-IPTC:CopyrightNotice", "-IPTC:Caption-Abstract",
+    "-IPTC:ObjectName", "-IPTC:Keywords", "-IPTC:CodedCharacterSet",
+    "-XMP-dc:Creator", "-XMP-dc:Rights", "-XMP-dc:Title",
+    "-XMP-dc:Description", "-XMP-dc:Subject",
+]
+
+
+def schreibe_bild(bild: QImage, ziel: Path, qualitaet: int, quelle: Path,
+                  exiftool=None) -> bool:
+    """Bild samt sRGB-Profil und den Angaben aus dem Original schreiben.
+
+    Erst unter einem Hilfsnamen: bricht es mittendrin ab (Platte voll),
+    liegt keine halbe Datei unter dem richtigen Namen.
+    """
+    bild.setColorSpace(QColorSpace(QColorSpace.NamedColorSpace.SRgb))
+    hilfe = ziel.with_name(f".{ziel.stem}.wimmich{ziel.suffix}")
+    try:
+        if not bild.save(str(hilfe), None, qualitaet):
+            return False
+        if exiftool is not None and exiftool.available:
+            beiwagen = quelle.with_suffix(".xmp")
+            quellen = [quelle, *([beiwagen] if is_raw(quelle)
+                                 and beiwagen.exists() else [])]
+            try:
+                for woher in quellen:
+                    exiftool.execute(
+                        ["-charset", "filename=utf8", "-overwrite_original",
+                         "-m", "-TagsFromFile", str(woher), *_MITNEHMEN,
+                         str(hilfe)])
+            except (ExifToolError, OSError, ValueError):
+                pass          # ohne die Angaben ist das Bild trotzdem gut
+        hilfe.replace(ziel)
+        return True
+    except OSError:
+        return False
+    finally:
+        hilfe.unlink(missing_ok=True)

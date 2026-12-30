@@ -105,6 +105,16 @@ def ist_dauerhafter_fehler(meldung: str) -> bool:
 
 
 
+def _kopfsicher(name: str) -> str:
+    """Dateiname für den Kopf eines Formularteils.
+
+    Ein Anführungszeichen oder ein Zeilenumbruch im Namen (auf dem Mac
+    erlaubt) beendete die Angabe vorzeitig. Den echten Namen bekommt der
+    Server im Feld „filename".
+    """
+    return name.translate({34: "'", 10: " ", 13: " "})
+
+
 class _MultipartStrom:
     """Multipart-Rumpf, der die Dateien erst beim Absenden liest.
 
@@ -117,7 +127,9 @@ class _MultipartStrom:
 
     BLOCK = 1024 * 256
 
-    def __init__(self, boundary: str, felder: dict, dateien: list) -> None:
+    def __init__(self, boundary: str, felder: dict, dateien: list,
+                 abgebrochen=None) -> None:
+        self._abgebrochen = abgebrochen
         self._teile: list = []          # bytes ODER (Pfad, Groesse)
         for name, wert in felder.items():
             self._teile.append((
@@ -128,7 +140,7 @@ class _MultipartStrom:
             self._teile.append((
                 f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="{name}"; '
-                f'filename="{dateiname}"\r\n'
+                f'filename="{_kopfsicher(dateiname)}"\r\n'
                 f"Content-Type: {content_type_for(dateiname)}\r\n\r\n"
             ).encode("utf-8"))
             self._teile.append((str(pfad), Path(pfad).stat().st_size))
@@ -140,6 +152,7 @@ class _MultipartStrom:
             for teil in self._teile)
         self._i = 0
         self._offen = None
+        self._uebrig = 0                # was von der offenen Datei noch fehlt
         self._rest = b""
 
     def __len__(self) -> int:
@@ -147,6 +160,8 @@ class _MultipartStrom:
 
     def read(self, menge: int = -1) -> bytes:
         """Naechstes Stueck. menge<0 heisst: alles - das meiden wir."""
+        if self._abgebrochen is not None and self._abgebrochen():
+            raise ImmichError("abgebrochen")
         if menge is None or menge < 0:
             menge = self.BLOCK
         while len(self._rest) < menge and self._i < len(self._teile):
@@ -154,11 +169,20 @@ class _MultipartStrom:
             if isinstance(teil, tuple):
                 if self._offen is None:
                     self._offen = open(teil[0], "rb")   # noqa: SIM115
-                stueck = self._offen.read(max(menge - len(self._rest),
-                                              self.BLOCK))
+                    self._uebrig = teil[1]
+                # Genau die angekündigte Menge: eine Datei, die während des
+                # Hochladens wächst oder schrumpft, brächte sonst die
+                # Längenangabe durcheinander, und der Server wartete.
+                stueck = self._offen.read(min(self._uebrig, max(
+                    menge - len(self._rest), self.BLOCK)))
                 if stueck:
+                    self._uebrig -= len(stueck)
                     self._rest += stueck
                     continue
+                if self._uebrig:
+                    self.close()
+                    raise ImmichError("Datei hat sich während des Hochladens "
+                                      "geändert")
                 self._offen.close()
                 self._offen = None
                 self._i += 1
@@ -305,6 +329,8 @@ class ImmichClient:
         self.base_url = normalise_base_url(base_url)
         self.api_key = (api_key or "").strip()
         self.info = ServerInfo()
+        # Wird beim Hochladen gefragt; True bricht mitten in der Datei ab
+        self.abgebrochen = None
         # Fuer die Diagnose: warum die letzte Vorschau nicht kam und
         # welche Wege dabei probiert wurden.
         self.letzte_vorschauversuche: list[str] = []
@@ -378,7 +404,19 @@ class ImmichClient:
         try:
             return json.loads(payload)
         except ValueError:
-            return None
+            # Bis 0.4.7 kam hier None heraus, und das hieß überall „nichts
+            # da": eine Wartungs- oder Anmeldeseite mit Status 200 räumte
+            # so Alben, Personen und Serverbilder aus dem Index.
+            raise ImmichError("Der Server antwortet mit etwas anderem als "
+                              "Immich (Anmelde- oder Wartungsseite?)",
+                              status) from None
+
+    def _json_als(self, art: type, method: str, path: str, **kwargs):
+        """Wie _json, verlangt aber eine Liste bzw. ein Wörterbuch."""
+        data = self._json(method, path, **kwargs)
+        if not isinstance(data, art):
+            raise ImmichError("Unerwartete Antwort des Servers auf " + path)
+        return data
 
     # -- Verbinden -----------------------------------------------------
 
@@ -452,13 +490,13 @@ class ImmichClient:
             return {}
         payload = {"assets": [{"id": ident, "checksum": checksum}
                               for ident, checksum in items]}
-        data = self._json(
-            "POST",
+        data = self._json_als(
+            dict, "POST",
             self._path("/assets/bulk-upload-check", "/asset/bulk-upload-check"),
             body=payload,
         )
         result: dict[str, str | None] = {}
-        for entry in (data or {}).get("results", []):
+        for entry in data.get("results") or []:
             # 'reject' mit Grund 'duplicate' heißt: liegt schon da.
             if entry.get("action") == "reject" and entry.get("reason") == "duplicate":
                 result[entry["id"]] = entry.get("assetId")
@@ -533,8 +571,12 @@ class ImmichClient:
         try:
             data = json.loads(payload)
         except ValueError:
-            return None, False
-        return data.get("id"), bool(data.get("duplicate"))
+            data = None
+        # Ohne Kennung ist nichts angekommen. Früher galt die Datei dann
+        # trotzdem als erledigt und wurde nie wieder angeboten.
+        if not isinstance(data, dict) or not data.get("id"):
+            raise ImmichError("Upload ohne Bestätigung des Servers")
+        return data["id"], bool(data.get("duplicate"))
 
     def _post_multipart(self, fields: dict, dateien: list, headers: dict | None):
         """Hochladen, ohne die Datei in den Speicher zu holen.
@@ -546,14 +588,17 @@ class ImmichClient:
         Jetzt wird der Rumpf stueckweise von der Platte gelesen.
         """
         boundary = uuid.uuid4().hex
-        strom = _MultipartStrom(boundary, fields, dateien)
-        return self._request(
-            "POST", self._path("/assets", "/asset/upload"),
-            raw=strom,
-            content_type=f"multipart/form-data; boundary={boundary}",
-            extra_headers={**(headers or {}),
-                           "Content-Length": str(len(strom))},
-        )
+        strom = _MultipartStrom(boundary, fields, dateien, self.abgebrochen)
+        try:
+            return self._request(
+                "POST", self._path("/assets", "/asset/upload"),
+                raw=strom,
+                content_type=f"multipart/form-data; boundary={boundary}",
+                extra_headers={**(headers or {}),
+                               "Content-Length": str(len(strom))},
+            )
+        finally:
+            strom.close()      # sonst bleibt die Datei auf Windows gesperrt
 
     # -- Bilder, die (nur) auf dem Server liegen ------------------------
 
@@ -564,11 +609,13 @@ class ImmichClient:
         schon fuer die Bilder einer Person benutzt. Ein reines
         GET /assets gibt es in neueren Immich-Fassungen nicht mehr.
         """
-        data = self._json(
-            "POST", self._path("/search/metadata", "/search/metadata"),
+        data = self._json_als(
+            dict, "POST", "/search/metadata",
             body={"page": seite, "size": groesse, "withExif": True},
-        ) or {}
-        eintraege = (data.get("assets") or {})
+        )
+        eintraege = data.get("assets")
+        if not isinstance(eintraege, dict):
+            raise ImmichError("Unerwartete Antwort des Servers auf die Bilderliste")
         elemente = eintraege.get("items") or []
         weiter = bool(eintraege.get("nextPage"))
         return elemente, weiter
@@ -667,7 +714,7 @@ class ImmichClient:
 
 
     def albums(self) -> list[Album]:
-        data = self._json("GET", self._path("/albums", "/album")) or []
+        data = self._json_als(list, "GET", self._path("/albums", "/album"))
         return [
             Album(id=a["id"], name=a.get("albumName", ""),
                   asset_count=int(a.get("assetCount") or 0))
@@ -676,9 +723,9 @@ class ImmichClient:
 
     def album_assets(self, album_id: str) -> list[dict]:
         """Alle Bilder eines Albums."""
-        data = self._json(
-            "GET", self._path(f"/albums/{album_id}", f"/album/{album_id}")
-        ) or {}
+        data = self._json_als(
+            dict, "GET", self._path(f"/albums/{album_id}", f"/album/{album_id}")
+        )
         return data.get("assets") or []
 
     def create_album(self, name: str, asset_ids: list[str] | None = None) -> str:
@@ -734,11 +781,11 @@ class ImmichClient:
         result: list[Person] = []
         page = 1
         while True:
-            data = self._json(
-                "GET", self._path("/people", "/person"),
+            data = self._json_als(
+                dict, "GET", self._path("/people", "/person"),
                 query={"page": page, "size": 500,
                        "withHidden": "true" if with_hidden else "false"},
-            ) or {}
+            )
             batch = data.get("people") or []
             result.extend(
                 Person(id=entry["id"],

@@ -176,6 +176,13 @@ _OHNE_LOKAL = ("NOT EXISTS (SELECT 1 FROM photo_assets a "
                "WHERE a.server = r.server AND a.immich_id = r.immich_id "
                "AND a.immich_id <> '')")
 
+# albums.dirty: Inhalt und Name getrennt merken. Bis 0.4.7 war beides
+# dasselbe, und wer ein Bild in ein Album legte, machte damit eine
+# Umbenennung in Immich rückgängig.
+INHALT_GEAENDERT, NAME_GEAENDERT = 1, 2
+
+SUCHGRENZE = 5000        # so viele Treffer zeigt die Suche höchstens
+
 _FTS_COLUMNS = ("filename", "folder", "camera", "lens", "title", "caption", "keywords")
 
 _FTS_SCHEMA = """
@@ -709,7 +716,8 @@ class Database:
     def search(self, query: str, min_rating: int = 0, stacked: bool = True,
                prefer_raw: bool = True, show_rejects: bool = True,
                labels: list[str] | None = None, unlabeled: bool = False,
-               limit: int = 5000) -> list[sqlite3.Row]:
+               limit: int = SUCHGRENZE, order: str = "taken_at",
+               desc: bool = False) -> list[sqlite3.Row]:
         query = query.strip()
         if not query:
             return []
@@ -721,8 +729,8 @@ class Database:
                 params: list = [_fts_query(query)]
                 where, params = _add_filters(where, params, min_rating,
                                              show_rejects, labels, unlabeled)
-                return self._select(where, params, "taken_at", stacked,
-                                    prefer_raw, limit)
+                return self._select(where, params, order, stacked,
+                                    prefer_raw, limit, desc=desc)
             except sqlite3.OperationalError:
                 pass  # ungültige FTS-Syntax -> LIKE-Fallback
 
@@ -733,7 +741,8 @@ class Database:
         params = [like] * 6
         where, params = _add_filters(where, params, min_rating,
                                      show_rejects, labels, unlabeled)
-        return self._select(where, params, "taken_at", stacked, prefer_raw, limit)
+        return self._select(where, params, order, stacked, prefer_raw, limit,
+                            desc=desc)
 
     def _select(self, where: str, params: list, order: str, stacked: bool,
                 prefer_raw: bool, limit: int = 0,
@@ -874,6 +883,19 @@ class Database:
             self.conn.execute(
                 "UPDATE photos SET checksum=? WHERE path=?", (checksum, path))
 
+    def lesefehler_freigeben(self, server: str) -> None:
+        """Dateien wieder anbieten, die nur wegen eines Lesefehlers ruhen.
+
+        Bis 0.4.7 bekam auch eine unlesbare Datei die leere Kennung für
+        „erledigt". Zu erkennen ist sie daran, dass ihre Prüfsumme fehlt:
+        was der Server ablehnt, wurde vorher gelesen.
+        """
+        self.conn.execute(
+            "DELETE FROM photo_assets WHERE server=? AND immich_id='' "
+            "AND path IN (SELECT path FROM photos "
+            "WHERE checksum IS NULL OR checksum='')", (server,))
+        self.conn.commit()
+
     def set_checksum(self, photo_id: int, checksum: str) -> None:
         self.conn.execute("UPDATE photos SET checksum=? WHERE id=?",
                           (checksum, photo_id))
@@ -899,7 +921,7 @@ class Database:
                 keep.add(row["id"])
                 # Einen lokal geänderten Namen NICHT überschreiben - er
                 # geht beim nächsten Abgleich auf den Server.
-                if row["dirty"]:
+                if row["dirty"] & NAME_GEAENDERT:
                     conn.execute(
                         "UPDATE albums SET asset_count=?, synced_at=?, "
                         "immich_id=? WHERE id=?",
@@ -1258,8 +1280,8 @@ class Database:
 
     def rename_album(self, album_id: str, name: str) -> None:
         self.conn.execute(
-            "UPDATE albums SET name=?, dirty=1 WHERE id=?",
-            (name.strip() or "Ohne Namen", album_id))
+            "UPDATE albums SET name=?, dirty=dirty|? WHERE id=?",
+            (name.strip() or "Ohne Namen", NAME_GEAENDERT, album_id))
         self.conn.commit()
 
     def delete_album(self, album_id: str) -> None:
@@ -1296,7 +1318,8 @@ class Database:
             "VALUES(?,?,?,0,?) ON CONFLICT(album_id, path, immich_id) "
             "DO UPDATE SET entfernt=0, added=excluded.added",
             eintraege)
-        self.conn.execute("UPDATE albums SET dirty=1 WHERE id=?", (album_id,))
+        self.conn.execute("UPDATE albums SET dirty=dirty|? WHERE id=?",
+                          (INHALT_GEAENDERT, album_id))
         self.conn.commit()
         return len(eintraege)
 
@@ -1318,7 +1341,8 @@ class Database:
             "VALUES(?,?,?,1,?) ON CONFLICT(album_id, path, immich_id) "
             "DO UPDATE SET entfernt=1, added=excluded.added",
             eintraege)
-        self.conn.execute("UPDATE albums SET dirty=1 WHERE id=?", (album_id,))
+        self.conn.execute("UPDATE albums SET dirty=dirty|? WHERE id=?",
+                          (INHALT_GEAENDERT, album_id))
         self.conn.commit()
         return len(eintraege)
 
@@ -1332,23 +1356,35 @@ class Database:
         """Alben DIESES Servers mit lokalen Änderungen, die dorthin sollen."""
         return self.conn.execute(
             "SELECT * FROM albums WHERE server=? "
-            "AND (dirty=1 OR (local=1 AND immich_id=''))", (server,)
+            "AND (dirty<>0 OR (local=1 AND immich_id=''))", (server,)
         ).fetchall()
 
-    def album_sauber(self, album_id: str, immich_id: str = "") -> None:
-        if immich_id:
-            self.conn.execute(
-                "UPDATE albums SET immich_id=?, dirty=0, synced_at=? WHERE id=?",
-                (immich_id, time.time(), album_id))
-        else:
-            self.conn.execute(
-                "UPDATE albums SET dirty=0, synced_at=? WHERE id=?",
-                (time.time(), album_id))
+    def album_name_geschoben(self, album_id: str, name: str) -> None:
+        """Der Server hat diesen Namen jetzt - auch wenn noch Bilder fehlen."""
+        self.conn.execute(
+            "UPDATE albums SET dirty=dirty & ? WHERE id=? AND name=?",
+            (~NAME_GEAENDERT, album_id, name))
+        self.conn.commit()
+
+    def album_sauber(self, album_id: str, immich_id: str, stand: float,
+                     name: str) -> None:
+        """Album als geschoben vermerken - soweit es geschoben IST.
+
+        Zwischen dem Lesen (stand) und hier lagen Netzabrufe. Was in der
+        Zeit im Fenster geändert wurde, bleibt vorgemerkt.
+        """
+        self.conn.execute(
+            "UPDATE albums SET immich_id=?, synced_at=?, "
+            "dirty = (CASE WHEN EXISTS (SELECT 1 FROM album_photos "
+            "  WHERE album_id=albums.id AND added>=?) THEN ? ELSE 0 END) "
+            "| (CASE WHEN name<>? THEN ? ELSE 0 END) WHERE id=?",
+            (immich_id, time.time(), stand, INHALT_GEAENDERT,
+             name, NAME_GEAENDERT, album_id))
         # Erledigte Grabsteine wegräumen: das Bild ist auf dem Server
         # aus dem Album heraus, es gibt nichts mehr zu tun.
         self.conn.execute(
-            "DELETE FROM album_photos WHERE album_id=? AND entfernt=1",
-            (album_id,))
+            "DELETE FROM album_photos WHERE album_id=? AND entfernt=1 "
+            "AND (added IS NULL OR added<?)", (album_id, stand))
         self.conn.commit()
 
     def album_count(self, album_id: str, server: str) -> int:
